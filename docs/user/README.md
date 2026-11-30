@@ -60,5 +60,6 @@ boots its existing disk and uses the local account created on the first run.
 The SSH command above follows `main`. For an instance you plan to keep, pin
 the package in your project's [flake lock](flake.md) before installing.
 
+- [Manage a VM and its installation media](operate.md)
 - [Run a Windows command in CI](ci.md)
 - [Configure a downstream flake](flake.md)

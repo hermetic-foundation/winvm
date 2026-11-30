@@ -1,0 +1,75 @@
+# Manage a Windows VM
+
+Use the packaged `winvm` command from the [first-run guide](README.md).
+The default VM has two virtual CPUs, 4 GiB of RAM, and an 80 GiB virtual disk.
+
+## Install from your own ISO
+
+For a fresh VM, set `WINVM_PASSWORD_FILE` to the private file containing the
+initial password. To choose your own, save one nonempty UTF-8 line in a
+regular file with mode `0600`. Supply a local x64 Windows 11 Enterprise
+LTSC 2024 commercial or evaluation ISO at install time.
+
+```sh
+winvm up --wait --iso /absolute/path/to/windows-ltsc.iso
+```
+
+`--iso` skips the managed ISO download and leaves your source ISO intact.
+Commercial media is available through [Microsoft Volume Licensing](https://learn.microsoft.com/en-us/microsoft-365/commerce/licenses/download-vl-products).
+For a project that requires a specific ISO digest or image name, set those
+options in its [flake profile](flake.md).
+
+## Check readiness and run a command
+
+```sh
+winvm status --json
+winvm exec -- powershell.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+```
+
+The JSON field `state` is `stopped`, `starting`, or `running`. Use `ready`
+to decide when to run commands. Windows Setup can still be working while
+`state` is `running`. For a fresh instance, the command prints this object.
+
+```json
+{"schemaVersion":1,"state":"stopped","ready":false,"installed":false,"installationMediaAttached":false}
+```
+
+`exec` runs under the Windows guest agent service account. Pass the executable
+and its arguments after `--`. In the example, single quotes keep the Linux
+shell from expanding the PowerShell variable. Guest stdout and stderr arrive
+separately after the command finishes. A host operation error prints a
+`winvm:` diagnostic on stderr and returns status `125`. A guest program can
+also exit with `125`. The [CI guide](ci.md) explains how to handle guest
+failures and Windows exit codes above 255.
+
+## Stop and resume
+
+```sh
+winvm stop
+winvm up --wait
+```
+
+Shutdown preserves the Windows disk, UEFI variables, and TPM state. After a
+successful install, the supervisor removes the generated setup and answer ISOs
+during normal shutdown. If it exits early, those files can remain in the
+private state directory, including the password on the answer disc. Starting
+the installed VM again removes any remaining install ISOs before booting.
+
+You can close your Linux shell while the VM runs. Use `stop` when you want
+Windows to shut down.
+
+From the winvm checkout, `nix run .#winvm -- status --json` invokes the same
+packaged CLI for a single command.
+
+## Choose where files live
+
+| Setting | Purpose | Default |
+| --- | --- | --- |
+| `WINVM_STATE_DIR` or global `--state-dir` | Private directory for one VM, including its disk and `vm.log` | `$XDG_STATE_HOME/winvm/<profile-name>`, normally `~/.local/state/winvm/winvm` for the default profile |
+| `XDG_CACHE_HOME` | Parent of the verified evaluation ISO cache on the host | `~/.cache`, with media in `winvm/media/` beneath it |
+| `WINVM_PASSWORD_FILE` or `up --password-file` | Initial local account password on first install | Supply a file when installing |
+
+Keep the state directory private (mode `0700`). The generated answer ISO
+contains the password during installation. Reuse the original flake profile
+for an existing instance. Set a distinct state directory for each VM you want
+to run at the same time. [Downstream flake profiles](flake.md)
