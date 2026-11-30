@@ -121,6 +121,70 @@ fi
 printf '%s' 'winvm stdout' | cmp - "$work_dir/guest-stdout"
 printf '%s' 'winvm stderr' | cmp - "$work_dir/guest-stderr"
 
+printf 'Copying a workspace and retrieving test artifacts after a failed command\n'
+workspace="$work_dir/test workspace"
+mkdir -p "$workspace/scripts" "$workspace/inputs/empty" "$workspace/reports"
+dd if=/dev/zero bs=70000 count=2 status=none >"$workspace/inputs/binary.dat"
+printf '\001\r\n\377' >>"$workspace/inputs/binary.dat"
+printf '%s' 'host copy' >"$workspace/unrequested.log"
+printf '%s' 'previous report' >"$workspace/reports/junit.xml"
+cat >"$workspace/scripts/run tests.ps1" <<'POWERSHELL'
+param([string]$Label)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if ($Label -cne 'one "quoted" argument\') { throw 'Unexpected script argument.' }
+if (-not (Test-Path -LiteralPath 'inputs\empty' -PathType Container)) { throw 'Empty input directory is missing.' }
+$cwd = [IO.Directory]::GetCurrentDirectory()
+$report = [IO.Path]::Combine($cwd, 'reports\junit.xml')
+[IO.File]::WriteAllText($report, '<testsuite tests="1" failures="1"/>')
+[void][IO.Directory]::CreateDirectory([IO.Path]::Combine($cwd, 'reports\test logs'))
+Copy-Item -LiteralPath 'inputs\binary.dat' -Destination 'reports\test logs\run [1].log'
+[IO.File]::WriteAllText([IO.Path]::Combine($cwd, 'unrequested.log'), 'guest copy')
+[IO.File]::WriteAllText([IO.Path]::Combine($cwd, 'guest-only.txt'), 'guest copy')
+[Console]::Out.Write('workspace stdout')
+[Console]::Error.Write('workspace stderr')
+exit 23
+POWERSHELL
+guest_exit=0
+label='one "quoted" argument'
+"$winvm" exec --workspace "$workspace" --artifact reports/junit.xml --artifact 'reports/test logs/run [1].log' \
+    -- powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '.\scripts\run tests.ps1' \
+    "$label\\" >"$work_dir/workspace-stdout" 2>"$work_dir/workspace-stderr" || guest_exit=$?
+if (( guest_exit != 23 )); then
+    cat "$work_dir/workspace-stderr" >&2
+    printf 'Expected workspace command exit 23, got %d.\n' "$guest_exit" >&2
+    exit 1
+fi
+printf '%s' 'workspace stdout' | cmp - "$work_dir/workspace-stdout"
+printf '%s' 'workspace stderr' | cmp - "$work_dir/workspace-stderr"
+printf '%s' '<testsuite tests="1" failures="1"/>' | cmp - "$workspace/reports/junit.xml"
+cmp -- "$workspace/inputs/binary.dat" "$workspace/reports/test logs/run [1].log"
+printf '%s' 'host copy' | cmp - "$workspace/unrequested.log"
+test ! -e "$workspace/guest-only.txt"
+
+remove_report=$(cat <<'POWERSHELL'
+$ErrorActionPreference = 'Stop'
+Remove-Item -LiteralPath 'reports/junit.xml'
+[IO.File]::WriteAllBytes('empty.trx', [byte[]]@())
+POWERSHELL
+)
+guest_exit=0
+"$winvm" exec --workspace "$workspace" --artifact reports/junit.xml --artifact empty.trx \
+    -- powershell.exe -NoProfile -NonInteractive -Command "$remove_report" \
+    >"$work_dir/missing-stdout" 2>"$work_dir/missing-stderr" || guest_exit=$?
+if (( guest_exit != 125 )); then
+    cat "$work_dir/missing-stderr" >&2
+    printf 'Expected a missing artifact to return 125, got %d.\n' "$guest_exit" >&2
+    exit 1
+fi
+[[ $(<"$work_dir/missing-stderr") == *'copy artifact reports/junit.xml'* ]]
+printf '%s' '<testsuite tests="1" failures="1"/>' | cmp - "$workspace/reports/junit.xml"
+test -f "$workspace/empty.trx"
+test ! -s "$workspace/empty.trx"
+
+"$winvm" exec --workspace "$workspace" -- cmd.exe /d /c type unrequested.log >"$work_dir/cmd-stdout"
+cmp -- "$workspace/unrequested.log" "$work_dir/cmd-stdout"
+
 "$winvm" stop --timeout 2m >"$work_dir/stop-after-restart.log" 2>&1
 assert_stopped "$work_dir/status-after-stop.json"
-printf 'Passed Windows installation, restart, and guest command checks for %s.\n' "$edition"
+printf 'Passed Windows installation, restart, guest command, and artifact checks for %s.\n' "$edition"

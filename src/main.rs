@@ -4,12 +4,15 @@ mod job;
 mod job_result;
 mod protocol;
 mod vm;
+mod workspace;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+
+use crate::workspace::WorkspaceArgs;
 
 #[derive(Parser)]
 #[command(about = "Install and manage an unattended Windows VM on KVM")]
@@ -34,9 +37,11 @@ enum Command {
         /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
         #[arg(long)]
         iso: Option<PathBuf>,
-        /// Total time for installation, boot, provisioning and guest execution.
+        /// Total time for installation, provisioning, guest execution and file transfers.
         #[arg(long, default_value = "45m", value_parser = duration)]
         timeout: Duration,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
@@ -67,6 +72,8 @@ enum Command {
     Exec {
         #[arg(long, default_value = "5m", value_parser = duration)]
         timeout: Duration,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
@@ -90,6 +97,8 @@ enum Command {
         base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
@@ -101,6 +110,8 @@ enum Command {
         base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
@@ -121,13 +132,24 @@ fn run() -> Result<u8> {
             base_cache,
             iso,
             timeout,
+            workspace,
             argv,
             json,
-        } => return job::run(iso.as_deref(), base_cache.as_deref(), timeout, &argv, json),
+        } => {
+            return job::run(
+                iso.as_deref(),
+                base_cache.as_deref(),
+                timeout,
+                &workspace,
+                &argv,
+                json,
+            );
+        }
         Command::RunOwner {
             deadline_ns,
             base_cache,
             iso,
+            workspace,
             argv,
             json,
         } => {
@@ -135,6 +157,7 @@ fn run() -> Result<u8> {
                 iso.as_deref(),
                 base_cache.as_deref(),
                 deadline_ns,
+                &workspace,
                 &argv,
                 json,
             );
@@ -143,9 +166,16 @@ fn run() -> Result<u8> {
             job_dir,
             base_cache,
             iso,
+            workspace,
             argv,
         } => {
-            job::work(&job_dir, iso.as_deref(), base_cache.as_deref(), &argv)?;
+            job::work(
+                &job_dir,
+                iso.as_deref(),
+                base_cache.as_deref(),
+                &workspace,
+                &argv,
+            )?;
             return Ok(0);
         }
         command => command,
@@ -191,8 +221,18 @@ fn run() -> Result<u8> {
                 );
             }
         }
-        Command::Exec { timeout, argv } => {
-            return job_result::report_exec(vm::exec(&instance, &argv, Some(timeout))?);
+        Command::Exec {
+            timeout,
+            workspace,
+            argv,
+        } => {
+            let workspace = workspace.open(&instance.dir, None)?;
+            return job_result::report_exec(vm::exec(
+                &instance,
+                &argv,
+                workspace.as_ref(),
+                Some(timeout),
+            )?);
         }
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
         Command::Supervise => vm::supervise(&instance).context("VM supervisor")?,

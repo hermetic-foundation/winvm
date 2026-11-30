@@ -58,13 +58,25 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir "$work_dir/run-tmp"
+workspace="$work_dir/test workspace"
+mkdir "$work_dir/run-tmp" "$workspace"
+printf '\000prepared Windows fixture\377' >"$workspace/fixture.dat"
+cat >"$workspace/check.ps1" <<'POWERSHELL'
+$ErrorActionPreference = 'Stop'
+$fixture = [IO.File]::ReadAllBytes('fixture.dat')
+[void][IO.Directory]::CreateDirectory('reports')
+[IO.File]::WriteAllBytes('reports\fixture.dat', $fixture)
+[Console]::Out.Write('prepared Windows')
+exit 256
+POWERSHELL
+
 printf 'Installing the base with a disposable run job\n'
 (
     umask 022
     export TMPDIR="$work_dir/run-tmp"
-    exec "$winvm" run --json --base-cache "$cache" "${media_args[@]}" --timeout 60m -- \
-        powershell.exe -NoProfile -NonInteractive -Command "[Console]::Out.Write('prepared Windows'); exit 256"
+    exec "$winvm" run --json --base-cache "$cache" "${media_args[@]}" --timeout 60m \
+        --workspace "$workspace" --artifact reports/fixture.dat -- \
+        powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '.\check.ps1'
 ) >"$work_dir/run-stdout" 2>"$work_dir/run-stderr" &
 install_pid=$!
 start_deadline=$((SECONDS + 120))
@@ -83,8 +95,9 @@ guest_exit=0
 wait "$install_pid" || guest_exit=$?
 install_pid=
 (( guest_exit == 1 ))
-jq -es 'length == 1 and (.[0] | .outcome == "testFailure" and .exitCode == 256
+jq -es 'length == 1 and (.[0] | .outcome == "testFailure" and .exitCode == 256 and .error == null
     and (.stdoutBase64 | @base64d) == "prepared Windows")' "$work_dir/run-stdout" >/dev/null
+cmp -- "$workspace/fixture.dat" "$workspace/reports/fixture.dat"
 [[ -z $(find "$work_dir/run-tmp" -mindepth 1 -maxdepth 1 -print -quit) ]]
 [[ ! -e $work_dir/unused-iso-cache ]]
 

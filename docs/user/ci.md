@@ -34,8 +34,8 @@ fresh installation, it generates the local account password. To use local
 media, pass `--iso /absolute/path/to/windows.iso` before `--`.
 
 The default timeout is 45 minutes. `--timeout` sets one deadline for media
-retrieval, installation, provisioning, and command execution. A deadline
-returns status `124`. A host error returns status `125`. Cancellation by
+retrieval, installation, provisioning, command execution, and file transfers.
+A deadline returns status `124`. A host error returns status `125`. Cancellation by
 `SIGINT`, `SIGTERM`, `SIGHUP`, or `SIGQUIT` returns 128 plus the signal number.
 
 When the job ends, `winvm` powers off the VM, waits for its processes to
@@ -80,18 +80,34 @@ the incomplete build.
 
 ## Run your project's check
 
-Replace the PowerShell command with a check that runs under the Windows guest
-service account. The guest has no network adapter or shared checkout. For a
-short script kept in your repository, pass its contents as one argument. In
-the CI script above, replace the `exec winvm run` command with these lines.
+Replace the `winvm run` command in the CI script with a command that runs
+your project's check. Pass `--workspace` to copy the selected host directory
+into a fresh Windows directory and run the command there. Transfers use
+VirtIO serial and the guest stays offline.
 
 ```bash
-check=$(cat ci/check.ps1)
-exec winvm run --timeout 65m -- powershell.exe -NoProfile -NonInteractive -Command "$check"
+exec winvm run --timeout 65m --workspace . \
+	--artifact reports/junit.xml --artifact 'reports/test run.log' \
+	-- powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '.\ci\check.ps1'
 ```
 
-This passes the script text only. Any files it reads must exist in Windows.
-The host receives stdout and stderr separately after the command exits.
+Repeat `--artifact` for each file to copy back. Use literal paths relative to
+the workspace and separate directories with `/`. The example copies
+`reports/junit.xml` from Windows back to `reports/junit.xml` in the host
+checkout. `winvm` creates missing parent directories and replaces an existing
+report after the copy completes.
+
+After the command exits, `winvm` attempts every requested copy, even when the
+check fails. Copy errors appear in the JSON `error` field or on stderr in text
+mode. A copy error after a successful check returns status `125`. If the check
+already failed, its outcome and Windows exit code remain available in the
+job result.
+
+Select a workspace with ordinary files and directories that have
+Windows-compatible names. Keep the job's temporary directory and any
+prepared Windows cache outside the workspace. The same workspace and artifact
+flags work with `winvm exec` on a persistent VM.
+
 If the PowerShell script invokes a test executable, use `exit $LASTEXITCODE`
 after the invocation to pass through its exit code.
 
@@ -107,7 +123,7 @@ a diagnostic when available. Unavailable values are `null`.
 | 0 | `success` | The command exited with code 0 and the VM cleanup succeeded. |
 | 1 | `testFailure` | The command exited with a nonzero code or an unhandled exception. |
 | 124 | `timeout` | The job exceeded its deadline. |
-| 125 | `hostError` | Setup, communication, output capture, or cleanup failed. |
+| 125 | `hostError` | Setup, communication, output capture, artifact collection after a successful check, or cleanup failed. |
 | 128 + signal | `cancelled` | The job was interrupted by a cancellation signal. |
 
 To save the JSON result and emit both CI logs, capture the shell status before

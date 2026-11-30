@@ -12,7 +12,7 @@ nix run .#winvm -- run -- cmd.exe /c ver
 ```
 
 Each job gets a generated Windows password, one deadline, and automatic VM
-cleanup. [Run a Windows check in CI](docs/user/ci.md)
+cleanup. [Run Windows tests and collect artifacts in CI](docs/user/ci.md)
 
 ## Run Windows
 

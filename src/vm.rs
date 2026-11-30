@@ -13,6 +13,7 @@ use serde_json::json;
 use crate::base;
 use crate::instance::{InstallPassword, Instance};
 use crate::protocol::{Connection, GuestOutput};
+use crate::workspace::Workspace;
 
 const RETRY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,6 +37,11 @@ pub struct Status {
     pub ready: bool,
     pub installed: bool,
     installation_media_attached: bool,
+}
+
+pub struct Execution {
+    pub output: GuestOutput,
+    pub artifact_errors: Vec<anyhow::Error>,
 }
 
 pub fn up(
@@ -85,7 +91,8 @@ pub fn run_job(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     argv: &[String],
-) -> Result<GuestOutput> {
+    workspace: Option<&Workspace>,
+) -> Result<Execution> {
     require_kvm()?;
     if let Some(cache) = base_cache {
         base::prepare_job(instance, cache, iso, Some(InstallPassword::Generated), None)?;
@@ -94,7 +101,7 @@ pub fn run_job(
     }
     start(instance, VmLifetime::Job)?;
     wait_for_windows(instance, None)?;
-    exec(instance, argv, None)
+    exec(instance, argv, workspace, None)
 }
 
 fn require_kvm() -> Result<()> {
@@ -140,8 +147,9 @@ pub fn status(instance: &Instance) -> Result<Status> {
 pub fn exec(
     instance: &Instance,
     argv: &[String],
+    workspace: Option<&Workspace>,
     timeout: Option<Duration>,
-) -> Result<GuestOutput> {
+) -> Result<Execution> {
     ensure!(
         instance.installed()?,
         "the guest has not finished installation. Run winvm up --wait"
@@ -163,7 +171,14 @@ pub fn exec(
         agent(instance, io_timeout).context("the Windows guest agent is unavailable")?;
     let active = instance.lockfile("agent-active.lock")?;
     active.lock()?;
-    connection.guest_exec(argv, deadline)
+    let (output, artifact_errors) = match workspace {
+        Some(workspace) => workspace.exec(&mut connection, argv, deadline)?,
+        None => (connection.guest_exec(argv, deadline)?, Vec::new()),
+    };
+    Ok(Execution {
+        output,
+        artifact_errors,
+    })
 }
 
 pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
