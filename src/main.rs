@@ -26,6 +26,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a private file for the initial Windows password.
+    CreatePasswordFile {
+        /// Read the password from stdin and fail if the destination exists.
+        #[arg(long)]
+        stdin: bool,
+        /// Destination path. By default, generate a password or reuse a valid file.
+        path: PathBuf,
+    },
     /// Run one command in a private VM and discard the VM afterwards.
     Run {
         /// Reuse an installed Windows base from this private runner cache.
@@ -128,6 +136,16 @@ fn duration(value: &str) -> std::result::Result<Duration, String> {
 fn run() -> Result<u8> {
     let cli = Cli::parse();
     let command = match cli.command {
+        Command::CreatePasswordFile { stdin, path } => {
+            unsafe { libc::umask(0o077) };
+            let source = if stdin {
+                instance::PasswordFileSource::Stdin
+            } else {
+                instance::PasswordFileSource::Generated
+            };
+            instance::create_password_file(&path, source)?;
+            return Ok(0);
+        }
         Command::Run {
             base_cache,
             iso,
@@ -236,9 +254,10 @@ fn run() -> Result<u8> {
         }
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
         Command::Supervise => vm::supervise(&instance).context("VM supervisor")?,
-        Command::Run { .. } | Command::RunOwner { .. } | Command::RunWorker { .. } => {
-            unreachable!()
-        }
+        Command::CreatePasswordFile { .. }
+        | Command::Run { .. }
+        | Command::RunOwner { .. }
+        | Command::RunWorker { .. } => unreachable!(),
     }
     Ok(0)
 }

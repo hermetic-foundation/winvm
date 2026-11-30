@@ -24,11 +24,36 @@
               nativeBuildInputs = [
                 winvm
                 pkgs.jq
+                pkgs.python3
               ];
             }
             ''
               winvm --state-dir "$TMPDIR/state" status --json |
                 jq -e '.schemaVersion == 1 and .state == "stopped" and (.ready | not)'
+
+              password="$TMPDIR/config/winvm/password"
+              (umask 0200; winvm create-password-file "$password")
+              test -s "$password"
+              test "$(stat -c %a "$password")" = 600
+              test "$(stat -c %a "$TMPDIR/config/winvm")" = 700
+              cp "$password" "$TMPDIR/generated"
+              winvm create-password-file "$password"
+              cmp "$TMPDIR/generated" "$password"
+
+              supplied="$TMPDIR/config/winvm/supplied"
+              printf '  Synthetic password  \r\n' > "$TMPDIR/expected"
+              winvm create-password-file --stdin "$supplied" < "$TMPDIR/expected"
+              test "$(stat -c %a "$supplied")" = 600
+              cmp "$TMPDIR/expected" "$supplied"
+              if printf 'replacement\n' | winvm create-password-file --stdin "$supplied"; then
+                exit 1
+              fi
+              cmp "$TMPDIR/expected" "$supplied"
+              if printf 'two\nlines\n' | winvm create-password-file --stdin "$TMPDIR/invalid"; then
+                exit 1
+              fi
+              test ! -e "$TMPDIR/invalid"
+              python3 ${./tests/password-file-tty.py} "$(command -v winvm)"
               touch "$out"
             '';
         installMedia =
