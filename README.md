@@ -5,6 +5,15 @@ Run PowerShell on Windows 11 Enterprise LTSC 2024 from an x86-64 Linux host.
 account. The guest runs headless with networking disabled. You control it from
 your Linux shell without signing in to Windows or creating a Microsoft account.
 
+## Run a job in a fresh VM
+
+```sh
+nix run .#winvm -- run -- cmd.exe /c ver
+```
+
+Each job gets a generated Windows password, one deadline, and automatic VM
+cleanup. [Run a Windows check in CI](docs/user/ci.md)
+
 ## Run Windows
 
 [Install Windows and run your first PowerShell command](docs/user/README.md).
@@ -35,7 +44,6 @@ packages.x86_64-linux.windows-ci = winvm.lib.mkVM {
 [Complete flake example and options](docs/user/flake.md)
 
 - [Manage a VM, use a local ISO, and inspect its state](docs/user/operate.md)
-- [Run a Windows command in CI](docs/user/ci.md)
 - [Troubleshoot startup, timeouts, and provisioning](docs/user/troubleshooting.md)
 
 ## Contribute

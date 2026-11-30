@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::Deserialize;
 
 const LTSC_IMAGE: &str = "Windows 11 Enterprise LTSC";
@@ -17,6 +19,11 @@ struct InstallMedia<'a> {
     path: PathBuf,
     image_name: &'a str,
     alternate_image: Option<&'a str>,
+}
+
+pub enum InstallPassword<'a> {
+    File(&'a Path),
+    Generated,
 }
 
 #[derive(Deserialize)]
@@ -199,9 +206,12 @@ impl Instance {
         })
     }
 
-    pub fn prepare(&self, iso: Option<&Path>, password_file: &Path) -> Result<()> {
+    pub fn prepare(&self, iso: Option<&Path>, password: InstallPassword<'_>) -> Result<()> {
         ensure!(!self.prepared()?, "instance was already prepared");
-        let password = read_password(password_file)?;
+        let password = match password {
+            InstallPassword::File(path) => read_password(path)?,
+            InstallPassword::Generated => generate_password()?,
+        };
         let media = self.install_media(iso)?;
 
         let staging = self.path("preparing");
@@ -279,6 +289,14 @@ fn evaluation_iso() -> Result<PathBuf> {
         "evaluation ISO fetch failed. Supply a local ISO with --iso"
     );
     Ok(iso)
+}
+
+fn generate_password() -> Result<Vec<u8>> {
+    let mut random = [0_u8; 24];
+    File::open("/dev/urandom")?
+        .read_exact(&mut random)
+        .context("generate the temporary Windows password")?;
+    Ok(format!("Aa1!{}", STANDARD_NO_PAD.encode(random)).into_bytes())
 }
 
 fn read_password(path: &Path) -> Result<Vec<u8>> {

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::instance::Instance;
+use crate::instance::{InstallPassword, Instance};
 use crate::protocol::Connection;
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -19,6 +19,11 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const QMP: &str = "qmp.sock";
 const AGENT: &str = "agent.sock";
 const TPM: &str = "tpm.sock";
+
+enum VmLifetime {
+    Persistent,
+    Job,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,25 +47,38 @@ pub fn up(
         lock_until(&commands, Instant::now() + timeout)?;
         instance.check_profile()?;
         if !live(instance)? {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/kvm")
-                .context("open /dev/kvm for KVM acceleration")?;
+            require_kvm()?;
             if !instance.prepared()? {
                 instance.prepare(
                     iso,
-                    password.context(
+                    InstallPassword::File(password.context(
                         "provide --password-file or WINVM_PASSWORD_FILE for the local account",
-                    )?,
+                    )?),
                 )?;
             }
-            start(instance)?;
+            start(instance, VmLifetime::Persistent)?;
         }
     }
     if wait {
-        wait_for_windows(instance, Instant::now() + timeout)?;
+        wait_for_windows(instance, Some(Instant::now() + timeout))?;
     }
+    Ok(())
+}
+
+pub fn run_job(instance: &Instance, iso: Option<&Path>, argv: &[String]) -> Result<i32> {
+    require_kvm()?;
+    instance.prepare(iso, InstallPassword::Generated)?;
+    start(instance, VmLifetime::Job)?;
+    wait_for_windows(instance, None)?;
+    exec(instance, argv, None)
+}
+
+fn require_kvm() -> Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .context("open /dev/kvm for KVM acceleration")?;
     Ok(())
 }
 
@@ -95,20 +113,26 @@ pub fn status(instance: &Instance) -> Result<Status> {
     Ok(status)
 }
 
-pub fn exec(instance: &Instance, argv: &[String], timeout: Duration) -> Result<i32> {
+pub fn exec(instance: &Instance, argv: &[String], timeout: Option<Duration>) -> Result<i32> {
     ensure!(
         instance.installed()?,
         "the guest has not finished installation. Run winvm up --wait"
     );
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let lock = instance.lockfile("agent.lock")?;
-    lock_until(&lock, deadline)?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .context("guest command deadline passed while waiting for the agent")?;
-    let mut connection = agent(instance, IO_TIMEOUT.min(remaining))
-        .context("the Windows guest agent is unavailable")?;
+    let io_timeout = if let Some(deadline) = deadline {
+        lock_until(&lock, deadline)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .context("guest command deadline passed while waiting for the agent")?;
+        IO_TIMEOUT.min(remaining)
+    } else {
+        lock.lock()?;
+        IO_TIMEOUT
+    };
+    let mut connection =
+        agent(instance, io_timeout).context("the Windows guest agent is unavailable")?;
     let active = instance.lockfile("agent-active.lock")?;
     active.lock()?;
     let output = connection.guest_exec(argv, deadline)?;
@@ -163,7 +187,7 @@ pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn start(instance: &Instance) -> Result<()> {
+fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
     let log = File::create(instance.path("vm.log"))?;
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -172,16 +196,13 @@ fn start(instance: &Instance) -> Result<()> {
         .arg("supervise")
         .env_remove("WINVM_PASSWORD_FILE")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    // The VM stays up when its caller or terminal closes.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        .stdout(log.try_clone()?);
+    match lifetime {
+        VmLifetime::Persistent => {
+            command.stderr(log);
+            start_session(&mut command);
+        }
+        VmLifetime::Job => kill_on_parent_exit(&mut command),
     }
     let mut child = command.spawn().context("launch VM supervisor")?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -470,7 +491,7 @@ exit 0"#,
         "-Command".into(),
         script,
     ];
-    let output = guest.guest_exec(&argv, Instant::now() + Duration::from_secs(10))?;
+    let output = guest.guest_exec(&argv, Some(Instant::now() + Duration::from_secs(10)))?;
     Ok(match output.exit_code {
         Some(0) => Provisioning::Complete,
         Some(13) => Provisioning::Failed("the guest is not Enterprise LTSC 2024".into()),
@@ -483,7 +504,7 @@ exit 0"#,
     })
 }
 
-fn wait_for_windows(instance: &Instance, deadline: Instant) -> Result<()> {
+fn wait_for_windows(instance: &Instance, deadline: Option<Instant>) -> Result<()> {
     loop {
         if let Ok(error) = fs::read_to_string(instance.path("provision-error")) {
             bail!("Windows provisioning failed: {}", error.trim());
@@ -497,7 +518,7 @@ fn wait_for_windows(instance: &Instance, deadline: Instant) -> Result<()> {
             return Ok(());
         }
         ensure!(
-            Instant::now() < deadline,
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
             "Windows did not become ready before the timeout; the VM is still running"
         );
         thread::sleep(RETRY);
@@ -539,6 +560,22 @@ impl Drop for OwnedChild {
 }
 
 fn spawn_owned(command: &mut Command) -> Result<OwnedChild> {
+    kill_on_parent_exit(command);
+    Ok(OwnedChild(command.spawn()?))
+}
+
+pub fn start_session(command: &mut Command) {
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn kill_on_parent_exit(command: &mut Command) {
     let parent = std::process::id() as libc::pid_t;
     unsafe {
         command.pre_exec(move || {
@@ -551,5 +588,4 @@ fn spawn_owned(command: &mut Command) -> Result<OwnedChild> {
             Ok(())
         });
     }
-    Ok(OwnedChild(command.spawn()?))
 }

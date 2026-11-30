@@ -1,4 +1,5 @@
 mod instance;
+mod job;
 mod protocol;
 mod vm;
 
@@ -11,7 +12,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(about = "Install and manage an unattended Windows VM on KVM")]
 struct Cli {
-    /// Private directory for this VM's disk, firmware and TPM state.
+    /// Private directory for a persistent VM's disk, firmware and TPM state.
     #[arg(long, global = true, env = "WINVM_STATE_DIR")]
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -20,6 +21,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run one command in a fresh VM and discard the VM afterwards.
+    Run {
+        /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Total time for installation, boot, provisioning and guest execution.
+        #[arg(long, default_value = "45m", value_parser = duration)]
+        timeout: Duration,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Install a new VM or start an existing VM.
     Up {
         /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
@@ -57,6 +69,24 @@ enum Command {
     },
     #[command(hide = true)]
     Supervise,
+    #[command(hide = true)]
+    RunOwner {
+        #[arg(long)]
+        deadline_ns: u64,
+        #[arg(long, allow_hyphen_values = true)]
+        iso: Option<PathBuf>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    #[command(hide = true)]
+    RunWorker {
+        #[arg(long, allow_hyphen_values = true)]
+        job_dir: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        iso: Option<PathBuf>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
 }
 
 fn duration(value: &str) -> std::result::Result<Duration, String> {
@@ -69,13 +99,27 @@ fn duration(value: &str) -> std::result::Result<Duration, String> {
 
 fn run() -> Result<i32> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Command::Run { iso, timeout, argv } => return job::run(iso.as_deref(), timeout, &argv),
+        Command::RunOwner {
+            deadline_ns,
+            iso,
+            argv,
+        } => return job::own(iso.as_deref(), deadline_ns, &argv),
+        Command::RunWorker { job_dir, iso, argv } => {
+            let (profile, profile_bytes) = instance::Profile::load()?;
+            let instance = instance::Instance::open(&job_dir, profile, profile_bytes)?;
+            return vm::run_job(&instance, iso.as_deref(), &argv);
+        }
+        command => command,
+    };
     let (profile, profile_bytes) = instance::Profile::load()?;
     let dir = match cli.state_dir {
         Some(dir) => dir,
         None => instance::default_directory(&profile.name)?,
     };
     let instance = instance::Instance::open(&dir, profile, profile_bytes)?;
-    match cli.command {
+    match command {
         Command::Up {
             iso,
             password_file,
@@ -99,9 +143,12 @@ fn run() -> Result<i32> {
                 );
             }
         }
-        Command::Exec { timeout, argv } => return vm::exec(&instance, &argv, timeout),
+        Command::Exec { timeout, argv } => return vm::exec(&instance, &argv, Some(timeout)),
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
         Command::Supervise => vm::supervise(&instance).context("VM supervisor")?,
+        Command::Run { .. } | Command::RunOwner { .. } | Command::RunWorker { .. } => {
+            unreachable!()
+        }
     }
     Ok(0)
 }

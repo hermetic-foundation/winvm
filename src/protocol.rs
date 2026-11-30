@@ -116,10 +116,14 @@ impl Connection {
         Ok(serde_json::from_slice(&line)?)
     }
 
-    pub fn guest_exec(&mut self, argv: &[String], deadline: Instant) -> Result<GuestOutput> {
+    pub fn guest_exec(
+        &mut self,
+        argv: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<GuestOutput> {
         let (program, arguments) = argv.split_first().context("provide a guest executable")?;
         ensure!(
-            Instant::now() < deadline,
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
             "guest command deadline passed before launch"
         );
         let pid = self.call(
@@ -128,7 +132,7 @@ impl Connection {
         )?["pid"]
             .as_u64()
             .context("guest-exec reply did not include a PID")?;
-        while Instant::now() < deadline {
+        while deadline.is_none_or(|deadline| Instant::now() < deadline) {
             let response = self.call("guest-exec-status", json!({ "pid": pid }))?;
             let status: GuestExecStatus = serde_json::from_value(response)?;
             if status.exited {
@@ -254,7 +258,7 @@ mod tests {
         let output = guest
             .guest_exec(
                 &["program.exe".into(), "one argument".into(), "".into()],
-                Instant::now() + Duration::from_secs(1),
+                Some(Instant::now() + Duration::from_secs(1)),
             )
             .unwrap();
         assert_eq!(output.exit_code, Some(23));
@@ -277,7 +281,7 @@ mod tests {
         let mut agent = Connection::new(client, Duration::from_secs(1)).unwrap();
         assert!(
             agent
-                .guest_exec(&["program.exe".into()], Instant::now())
+                .guest_exec(&["program.exe".into()], Some(Instant::now()))
                 .is_err()
         );
         drop(agent);
