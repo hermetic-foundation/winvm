@@ -1,9 +1,10 @@
 mod answer;
 mod listing;
+mod wim;
 
 use std::env;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -33,6 +34,13 @@ fn run() -> Result<()> {
                 utf8(image)?,
                 io::stdout().lock(),
             )
+        }
+        [command, path, preferred, alternate] if command == "check-image" => {
+            let selected = wim::select(Path::new(path), utf8(preferred)?, utf8(alternate)?)?;
+            let mut out = io::stdout().lock();
+            out.write_all(selected.as_bytes())?;
+            out.flush()?;
+            Ok(())
         }
         _ => bail!("invalid media helper arguments"),
     }

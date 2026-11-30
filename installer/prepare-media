@@ -95,7 +95,7 @@ extract "${media_paths[0]}" "$stage/efisys.bin"
 extract "${media_paths[1]}" "$stage/efisys_noprompt.bin"
 extract "${media_paths[2]}" "$stage/install.wim"
 wimlib-imagex info "$stage/install.wim" --extract-xml="$stage/wim.xml" >"$stage/wim.log" 2>&1 || fail 'cannot read installation WIM/ESD metadata'
-image_name=$(perl "$assets/check-image.pl" "$stage/wim.xml" "$image_name" "$alternate_image")
+image_name=$("$assets/winvm-media" check-image "$stage/wim.xml" "$image_name" "$alternate_image")
 rm -f -- "$stage/install.wim" "$stage/wim.xml"
 perl "$assets/patch-efi.pl" "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
 
