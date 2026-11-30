@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, OsStr};
-use std::fs;
-use std::io::{self, Read};
-use std::os::fd::OwnedFd;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,10 +12,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::job_result::JobReport;
+
 const POLL: Duration = Duration::from_millis(25);
+const RESULT_FILE: &str = "job-result.json";
 static CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-pub fn run(iso: Option<&Path>, timeout: Duration, argv: &[String]) -> Result<i32> {
+pub fn run(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) -> Result<u8> {
+    match launch(iso, timeout, argv, json) {
+        Ok(status) => Ok(status),
+        Err(error) => emit(JobReport::host_error(error), json),
+    }
+}
+
+fn launch(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) -> Result<u8> {
     let deadline = monotonic_now()? + timeout;
     watch_for_cancellation()?;
 
@@ -30,26 +40,48 @@ pub fn run(iso: Option<&Path>, timeout: Duration, argv: &[String]) -> Result<i32
         .env_remove("WINVM_STATE_DIR")
         .env_remove("WINVM_PASSWORD_FILE")
         .stdin(owner);
+    if json {
+        command.arg("--json");
+    }
     append_guest_args(&mut command, iso, argv);
     crate::vm::start_session(&mut command);
 
-    ensure!(monotonic_now()? < deadline, "job deadline exceeded");
+    if monotonic_now()? >= deadline {
+        return emit(JobReport::timeout(), json);
+    }
     let mut child = command.spawn().context("start job owner")?;
     loop {
         if let Some(status) = child.try_wait().context("wait for job owner")? {
-            return status.code().with_context(|| format!("job owner {status}"));
+            return exit_code(status, "job owner");
         }
         let signal = CANCEL_SIGNAL.load(Ordering::Relaxed);
         if signal != 0 {
             drop(launcher);
             child.wait().context("wait for job cleanup")?;
-            return Ok(128 + signal);
+            return Ok(128 + signal as u8);
         }
         thread::sleep(POLL);
     }
 }
 
-pub fn own(iso: Option<&Path>, deadline_ns: u64, argv: &[String]) -> Result<i32> {
+pub fn own(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) -> Result<u8> {
+    let result = own_job(iso, deadline_ns, argv, json).unwrap_or_else(JobReport::host_error);
+    emit(result, json)
+}
+
+fn emit(result: JobReport, json: bool) -> Result<u8> {
+    result.emit(json)?;
+    Ok(result.status())
+}
+
+fn exit_code(status: std::process::ExitStatus, process: &str) -> Result<u8> {
+    status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .with_context(|| format!("{process} {status}"))
+}
+
+fn own_job(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) -> Result<JobReport> {
     let deadline = Duration::from_nanos(deadline_ns);
     watch_for_cancellation()?;
     // Adopt orphaned VM and setup processes so they can be reaped before deleting state.
@@ -57,12 +89,27 @@ pub fn own(iso: Option<&Path>, deadline_ns: u64, argv: &[String]) -> Result<i32>
         return Err(io::Error::last_os_error()).context("own job subprocesses");
     }
     if let Some(reason) = interruption(deadline)? {
-        return reason.exit_code();
+        return Ok(reason.report());
     }
     let dir = job_directory()?;
-    let outcome = run_worker(&dir, iso, argv, deadline);
-    fs::remove_dir_all(&dir).with_context(|| format!("remove job state {}", dir.display()))?;
-    outcome
+    let mut outcome =
+        run_worker(&dir, iso, argv, deadline, json).unwrap_or_else(JobReport::host_error);
+    if let Err(error) =
+        fs::remove_dir_all(&dir).with_context(|| format!("remove job state {}", dir.display()))
+    {
+        outcome.fail_cleanup(error);
+    }
+    Ok(outcome)
+}
+
+pub fn work(dir: &Path, iso: Option<&Path>, argv: &[String]) -> Result<()> {
+    let result = (|| {
+        let (profile, profile_bytes) = crate::instance::Profile::load()?;
+        let instance = crate::instance::Instance::open(dir, profile, profile_bytes)?;
+        crate::vm::run_job(&instance, iso, argv)
+    })();
+    let file = File::create_new(dir.join(RESULT_FILE)).context("create worker result")?;
+    JobReport::from_guest(result).write_json(BufWriter::new(file))
 }
 
 fn job_directory() -> Result<PathBuf> {
@@ -83,29 +130,38 @@ fn append_guest_args(command: &mut Command, iso: Option<&Path>, argv: &[String])
     command.arg("--").args(argv);
 }
 
-fn run_worker(dir: &Path, iso: Option<&Path>, argv: &[String], deadline: Duration) -> Result<i32> {
+fn run_worker(
+    dir: &Path,
+    iso: Option<&Path>,
+    argv: &[String],
+    deadline: Duration,
+    json: bool,
+) -> Result<JobReport> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("run-worker")
         .arg("--job-dir")
         .arg(dir)
         .stdin(Stdio::null());
+    if json {
+        command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+    }
     append_guest_args(&mut command, iso, argv);
     crate::vm::start_session(&mut command);
     crate::vm::kill_on_parent_exit(&mut command);
 
     if let Some(reason) = interruption(deadline)? {
-        return reason.exit_code();
+        return Ok(reason.report());
     }
     let mut worker = command.spawn().context("start job worker")?;
     let outcome = wait_for_worker(worker.id(), deadline);
     let status = stop_worker_group(&mut worker)?;
-    match outcome? {
-        Some(reason) => reason.exit_code(),
-        None => status
-            .code()
-            .with_context(|| format!("job worker {status}")),
+    if let Some(reason) = outcome? {
+        return Ok(reason.report());
     }
+    ensure!(status.success(), "job worker {status}");
+    let file = File::open(dir.join(RESULT_FILE)).context("open worker result")?;
+    serde_json::from_reader(BufReader::new(file)).context("read worker result")
 }
 
 enum Interruption {
@@ -114,10 +170,10 @@ enum Interruption {
 }
 
 impl Interruption {
-    fn exit_code(self) -> Result<i32> {
+    fn report(self) -> JobReport {
         match self {
-            Self::Deadline => bail!("job deadline exceeded"),
-            Self::Cancelled(signal) => Ok(128 + signal),
+            Self::Deadline => JobReport::timeout(),
+            Self::Cancelled(signal) => JobReport::cancelled(signal as u8),
         }
     }
 }

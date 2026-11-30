@@ -148,8 +148,8 @@ impl Connection {
 #[serde(rename_all = "kebab-case")]
 struct GuestExecStatus {
     exited: bool,
-    exitcode: Option<i32>,
-    signal: Option<i32>,
+    exitcode: Option<i64>,
+    signal: Option<i64>,
     out_data: Option<String>,
     err_data: Option<String>,
     #[serde(default)]
@@ -158,24 +158,49 @@ struct GuestExecStatus {
     err_truncated: bool,
 }
 
+pub enum GuestTermination {
+    Exited(u32),
+    Exception(u32),
+}
+
 pub struct GuestOutput {
-    pub exit_code: Option<u32>,
-    pub exception: Option<u32>,
+    pub termination: GuestTermination,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
 }
 
+impl GuestOutput {
+    pub fn exit_code(&self) -> Option<u32> {
+        match self.termination {
+            GuestTermination::Exited(code) => Some(code),
+            GuestTermination::Exception(_) => None,
+        }
+    }
+}
+
 impl GuestExecStatus {
     fn into_output(self) -> Result<GuestOutput> {
+        let termination = match (self.exitcode, self.signal) {
+            (Some(code), None) => GuestTermination::Exited(windows_code(code)?),
+            (None, Some(code)) => GuestTermination::Exception(windows_code(code)?),
+            _ => bail!("guest command did not return exactly one exit or exception code"),
+        };
         Ok(GuestOutput {
-            exit_code: self.exitcode.map(|code| code as u32),
-            exception: self.signal.map(|code| code as u32),
+            termination,
             stdout: STANDARD.decode(self.out_data.as_deref().unwrap_or(""))?,
             stderr: STANDARD.decode(self.err_data.as_deref().unwrap_or(""))?,
             truncated: self.out_truncated || self.err_truncated,
         })
     }
+}
+
+fn windows_code(code: i64) -> Result<u32> {
+    if let Ok(code) = u32::try_from(code) {
+        return Ok(code);
+    }
+    let signed = i32::try_from(code).context("Windows code exceeds 32 bits")?;
+    Ok(signed.cast_unsigned())
 }
 
 #[cfg(test)]
@@ -261,7 +286,7 @@ mod tests {
                 Some(Instant::now() + Duration::from_secs(1)),
             )
             .unwrap();
-        assert_eq!(output.exit_code, Some(23));
+        assert_eq!(output.exit_code(), Some(23));
         assert_eq!(output.stdout, b"stdout\n");
         assert_eq!(output.stderr, b"\0stderr\n");
         assert!(!output.truncated);
@@ -272,7 +297,23 @@ mod tests {
     fn windows_exception_codes_preserve_the_unsigned_value() {
         let value = json!({"exited": true, "signal": 0xc000_0005_u32 as i32});
         let status: GuestExecStatus = serde_json::from_value(value).unwrap();
-        assert_eq!(status.into_output().unwrap().exception, Some(0xc000_0005));
+        assert!(matches!(
+            status.into_output().unwrap().termination,
+            GuestTermination::Exception(0xc000_0005)
+        ));
+    }
+
+    #[test]
+    fn windows_exit_codes_preserve_all_32_bits() {
+        for exitcode in [i64::from(u32::MAX), -1] {
+            let value = json!({"exited": true, "exitcode": exitcode});
+            let status: GuestExecStatus = serde_json::from_value(value).unwrap();
+            assert_eq!(status.into_output().unwrap().exit_code(), Some(u32::MAX));
+        }
+
+        let invalid = json!({"exited": true, "exitcode": i64::from(u32::MAX) + 1});
+        let status: GuestExecStatus = serde_json::from_value(invalid).unwrap();
+        assert!(status.into_output().is_err());
     }
 
     #[test]

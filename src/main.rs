@@ -1,5 +1,6 @@
 mod instance;
 mod job;
+mod job_result;
 mod protocol;
 mod vm;
 
@@ -23,6 +24,9 @@ struct Cli {
 enum Command {
     /// Run one command in a fresh VM and discard the VM afterwards.
     Run {
+        /// Return a JSON result with separate base64-encoded guest logs.
+        #[arg(long)]
+        json: bool,
         /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
         #[arg(long)]
         iso: Option<PathBuf>,
@@ -72,6 +76,8 @@ enum Command {
     #[command(hide = true)]
     RunOwner {
         #[arg(long)]
+        json: bool,
+        #[arg(long)]
         deadline_ns: u64,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
@@ -97,19 +103,24 @@ fn duration(value: &str) -> std::result::Result<Duration, String> {
     Ok(duration)
 }
 
-fn run() -> Result<i32> {
+fn run() -> Result<u8> {
     let cli = Cli::parse();
     let command = match cli.command {
-        Command::Run { iso, timeout, argv } => return job::run(iso.as_deref(), timeout, &argv),
+        Command::Run {
+            iso,
+            timeout,
+            argv,
+            json,
+        } => return job::run(iso.as_deref(), timeout, &argv, json),
         Command::RunOwner {
             deadline_ns,
             iso,
             argv,
-        } => return job::own(iso.as_deref(), deadline_ns, &argv),
+            json,
+        } => return job::own(iso.as_deref(), deadline_ns, &argv, json),
         Command::RunWorker { job_dir, iso, argv } => {
-            let (profile, profile_bytes) = instance::Profile::load()?;
-            let instance = instance::Instance::open(&job_dir, profile, profile_bytes)?;
-            return vm::run_job(&instance, iso.as_deref(), &argv);
+            job::work(&job_dir, iso.as_deref(), &argv)?;
+            return Ok(0);
         }
         command => command,
     };
@@ -143,7 +154,9 @@ fn run() -> Result<i32> {
                 );
             }
         }
-        Command::Exec { timeout, argv } => return vm::exec(&instance, &argv, Some(timeout)),
+        Command::Exec { timeout, argv } => {
+            return job_result::report_exec(vm::exec(&instance, &argv, Some(timeout))?);
+        }
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
         Command::Supervise => vm::supervise(&instance).context("VM supervisor")?,
         Command::Run { .. } | Command::RunOwner { .. } | Command::RunWorker { .. } => {
@@ -155,7 +168,7 @@ fn run() -> Result<i32> {
 
 fn main() -> std::process::ExitCode {
     match run() {
-        Ok(code) => std::process::ExitCode::from(code as u8),
+        Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
             eprintln!("winvm: {error:#}");
             std::process::ExitCode::from(125)
