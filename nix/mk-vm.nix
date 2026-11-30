@@ -51,6 +51,19 @@ let
     };
     cargoLock.lockFile = ../Cargo.lock;
   };
+  media = pkgs.rustPlatform.buildRustPackage {
+    pname = "winvm-media";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../media;
+      fileset = lib.fileset.unions [
+        ../media/Cargo.toml
+        ../media/Cargo.lock
+        ../media/src
+      ];
+    };
+    cargoLock.lockFile = ../media/Cargo.lock;
+  };
   installer =
     pkgs.runCommand "winvm-installer"
       {
@@ -62,6 +75,7 @@ let
       ''
         mkdir -p "$out"
         cp -r ${../installer}/. "$out/"
+        cp ${media}/bin/winvm-media "$out/"
         patchShebangs "$out"
         wrapProgram "$out/prepare-media" --prefix PATH : ${
           lib.makeBinPath [

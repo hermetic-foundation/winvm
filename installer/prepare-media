@@ -84,7 +84,8 @@ cp --reflink=auto --sparse=always -- "$iso" "$stage/setup.iso"
 chmod 600 -- "$stage/setup.iso"
 verify_digest "$stage/setup.iso" "${WINVM_EXPECTED_ISO_SHA256:-}" 'Windows ISO'
 "$sevenzip" l -slt -ba -- "$stage/setup.iso" >"$stage/listing" 2>"$stage/extract.log" || fail 'cannot inspect source ISO (ISO9660/UDF support required)'
-mapfile -d '' -t media_paths < <(perl "$assets/media-paths.pl" "$stage/listing")
+"$assets/winvm-media" media-paths "$stage/listing" >"$stage/media-paths"
+mapfile -d '' -t media_paths <"$stage/media-paths"
 (( ${#media_paths[@]} == 3 )) || fail 'source must contain unique efisys.bin, efisys_noprompt.bin, and sources/install.wim (or install.esd)'
 extract() {
     "$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/setup.iso" "$1" >"$2" 2>"$stage/extract.log" || fail 'failed to extract required source-media asset'
