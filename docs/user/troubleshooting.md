@@ -55,5 +55,5 @@ networking disabled, so setup scripts must use files available inside the VM.
 
 `exec --timeout` bounds the host's wait. A guest process that exceeded the
 deadline can still be running. Check its state before retrying a command with
-side effects. For a disposable CI instance, shut down the VM during job cleanup.
+side effects. Use `winvm run` for a job that must power off its VM on timeout.
 [Run a Windows command in CI](ci.md)
