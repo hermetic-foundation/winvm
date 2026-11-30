@@ -49,9 +49,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -- "$WINVM_STATE_DIR"
-random_password=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
-printf 'Aa1!%s\n' "$random_password" >"$WINVM_PASSWORD_FILE"
-unset random_password
+"$winvm" create-password-file "$WINVM_PASSWORD_FILE"
 
 assert_running() {
     local attached=$1
