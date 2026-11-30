@@ -242,11 +242,14 @@ pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let commands = instance.lockfile("commands.lock")?;
     lock_until(&commands, deadline)?;
+    let mut quit_monitor = None;
     if live(instance)? {
         let request = (|| -> Result<()> {
             let mut monitor = qmp(instance).context("connect to the running VM for shutdown")?;
             if force {
                 monitor.qmp_quit()?;
+                // QEMU can discard a queued quit if the monitor disconnects before exit.
+                quit_monitor = Some(monitor);
             } else {
                 monitor.call("system_powerdown", json!({}))?;
             }
@@ -265,6 +268,7 @@ pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
         );
         thread::sleep(RETRY);
     }
+    drop(quit_monitor);
     Ok(())
 }
 

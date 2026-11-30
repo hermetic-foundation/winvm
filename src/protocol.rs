@@ -92,7 +92,7 @@ impl Connection {
         }
     }
 
-    pub fn qmp_quit(mut self) -> Result<()> {
+    pub fn qmp_quit(&mut self) -> Result<()> {
         self.send(json!({"execute": "quit"}))
     }
 
