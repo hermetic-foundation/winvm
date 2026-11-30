@@ -102,7 +102,8 @@ printf 'prepare-media: creating private answer media\n' >&2
 # The password is read only inside Perl, never by the shell or a command argument.
 perl "$assets/render-answer.pl" "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
 cp -- "$assets/bootstrap.ps1" "$stage/answer/bootstrap.ps1"
-perl -pe 's/\r?\n/\r\n/g' "$assets/SetupComplete.cmd" >"$stage/answer/SetupComplete.cmd"
+launcher=$(<"$assets/SetupComplete.cmd")
+printf '%s\r\n' "${launcher%$'\r'}" >"$stage/answer/SetupComplete.cmd"
 if [[ -n $provision ]]; then
     cp -- "$provision" "$stage/answer/provision.ps1"
     verify_digest "$stage/answer/provision.ps1" "${WINVM_EXPECTED_PROVISION_SHA256:-}" 'provisioning script'
