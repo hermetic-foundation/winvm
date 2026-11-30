@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::job_result::JobReport;
+use crate::workspace::WorkspaceArgs;
 
 const POLL: Duration = Duration::from_millis(25);
 const RESULT_FILE: &str = "job-result.json";
@@ -22,10 +23,11 @@ pub fn run(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     timeout: Duration,
+    workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<u8> {
-    match launch(iso, base_cache, timeout, argv, json) {
+    match launch(iso, base_cache, timeout, workspace, argv, json) {
         Ok(status) => Ok(status),
         Err(error) => emit(JobReport::host_error(error), json),
     }
@@ -35,6 +37,7 @@ fn launch(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     timeout: Duration,
+    workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<u8> {
@@ -55,7 +58,7 @@ fn launch(
     if json {
         command.arg("--json");
     }
-    append_guest_args(&mut command, iso, base_cache, argv);
+    append_guest_args(&mut command, iso, base_cache, workspace, argv);
     crate::vm::start_session(&mut command);
 
     if monotonic_now()? >= deadline {
@@ -80,11 +83,12 @@ pub fn own(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     deadline_ns: u64,
+    workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<u8> {
-    let result =
-        own_job(iso, base_cache, deadline_ns, argv, json).unwrap_or_else(JobReport::host_error);
+    let result = own_job(iso, base_cache, deadline_ns, workspace, argv, json)
+        .unwrap_or_else(JobReport::host_error);
     emit(result, json)
 }
 
@@ -104,6 +108,7 @@ fn own_job(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     deadline_ns: u64,
+    workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<JobReport> {
@@ -117,7 +122,7 @@ fn own_job(
         return Ok(reason.report());
     }
     let dir = job_directory()?;
-    let mut outcome = run_worker(&dir, iso, base_cache, argv, deadline, json)
+    let mut outcome = run_worker(&dir, iso, base_cache, workspace, argv, deadline, json)
         .unwrap_or_else(JobReport::host_error);
     if let Err(error) =
         fs::remove_dir_all(&dir).with_context(|| format!("remove job state {}", dir.display()))
@@ -131,15 +136,17 @@ pub fn work(
     dir: &Path,
     iso: Option<&Path>,
     base_cache: Option<&Path>,
+    workspace: &WorkspaceArgs,
     argv: &[String],
 ) -> Result<()> {
     let result = (|| {
         let (profile, profile_bytes) = crate::instance::Profile::load()?;
         let instance = crate::instance::Instance::open(dir, profile, profile_bytes)?;
-        crate::vm::run_job(&instance, iso, base_cache, argv)
+        let workspace = workspace.open(&instance.dir, base_cache)?;
+        crate::vm::run_job(&instance, iso, base_cache, argv, workspace.as_ref())
     })();
     let file = File::create_new(dir.join(RESULT_FILE)).context("create worker result")?;
-    JobReport::from_guest(result).write_json(BufWriter::new(file))
+    JobReport::from_execution(result).write_json(BufWriter::new(file))
 }
 
 fn job_directory() -> Result<PathBuf> {
@@ -157,6 +164,7 @@ fn append_guest_args(
     command: &mut Command,
     iso: Option<&Path>,
     base_cache: Option<&Path>,
+    workspace: &WorkspaceArgs,
     argv: &[String],
 ) {
     if let Some(iso) = iso {
@@ -165,6 +173,7 @@ fn append_guest_args(
     if let Some(cache) = base_cache {
         command.arg("--base-cache").arg(cache);
     }
+    workspace.append_args(command);
     command.arg("--").args(argv);
 }
 
@@ -172,6 +181,7 @@ fn run_worker(
     dir: &Path,
     iso: Option<&Path>,
     base_cache: Option<&Path>,
+    workspace: &WorkspaceArgs,
     argv: &[String],
     deadline: Duration,
     json: bool,
@@ -185,7 +195,7 @@ fn run_worker(
     if json {
         command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
     }
-    append_guest_args(&mut command, iso, base_cache, argv);
+    append_guest_args(&mut command, iso, base_cache, workspace, argv);
     crate::vm::start_session(&mut command);
     crate::vm::kill_on_parent_exit(&mut command);
 

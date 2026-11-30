@@ -3,6 +3,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import time
 import unittest
 
 TOOLS = ("prepare-media", "qemu-img", "swtpm", "qemu")
+WORKSPACE_ROOT = r"C:\Temp\job"
 
 
 def proc_start_time(pid):
@@ -78,8 +80,32 @@ def send_json(stream, response):
     stream.write(json.dumps(response).encode() + b"\n")
 
 
+def workspace_command(args, files, exit_code):
+    script = base64.b64decode(args[-1]).decode("utf-16-le")
+    operation = base64.b64decode(script.splitlines()[0].split("'")[1]).decode()
+    result = {"exited": True, "exitcode": 0}
+    if operation == "init":
+        encoded_path = base64.b64encode(WORKSPACE_ROOT.encode())
+        result["out-data"] = base64.b64encode(encoded_path).decode()
+    elif operation == "run":
+        request = json.loads(files[rf"{WORKSPACE_ROOT}\request.json"])
+        assert request["program"] == "job.exe"
+        source = files[rf"{WORKSPACE_ROOT}\workspace\inputs\fixture.dat"]
+        files[rf"{WORKSPACE_ROOT}\workspace\-reports\test result.log"] = b"report: " + source
+        result.update({
+            "exitcode": exit_code,
+            "out-data": base64.b64encode(b"guest output\n").decode(),
+            "err-data": base64.b64encode(b"guest diagnostics\n").decode(),
+        })
+    else:
+        assert operation in {"prepare", "check", "remove"}
+    return result
+
+
 def qemu(scenario):
     running = threading.Event()
+    workspace_files = {}
+    workspace_exit_code = {"workspace-artifact": 23, "workspace-success": 0}.get(scenario)
 
     def monitor(stream):
         send_json(stream, {"QMP": {}})
@@ -103,6 +129,8 @@ def qemu(scenario):
             return
         assert prefix == b"\xff"
         pending_command = False
+        workspace_status = None
+        open_file = None
         for line in stream:
             request = json.loads(line)
             command = request["execute"]
@@ -114,7 +142,10 @@ def qemu(scenario):
                 value = {}
             elif command == "guest-exec":
                 pending_command = args["path"] == "job.exe"
-                if pending_command:
+                workspace_status = None
+                if workspace_exit_code is not None and "-EncodedCommand" in args["arg"]:
+                    workspace_status = workspace_command(args["arg"], workspace_files, workspace_exit_code)
+                elif pending_command:
                     record("guest", args=args["arg"])
                 else:
                     record("provision")
@@ -122,7 +153,9 @@ def qemu(scenario):
             elif command == "guest-exec-status":
                 if pending_command and scenario == "cancel":
                     time.sleep(60)
-                if pending_command and scenario == "combined-timeout":
+                if workspace_status is not None:
+                    value = workspace_status
+                elif pending_command and scenario == "combined-timeout":
                     value = {"exited": False}
                 elif pending_command:
                     value = {
@@ -133,6 +166,31 @@ def qemu(scenario):
                     }
                 else:
                     value = {"exited": True, "exitcode": 11 if scenario == "unready" else 0}
+            elif command == "guest-file-open":
+                assert workspace_exit_code is not None
+                path = args["path"]
+                if args["mode"] == "rb" and path not in workspace_files:
+                    send_json(stream, {
+                        "error": {"class": "GenericError", "desc": "guest artifact is missing"},
+                        "id": request["id"],
+                    })
+                    continue
+                contents = workspace_files[path] if args["mode"] == "rb" else b""
+                open_file = (path, io.BytesIO(contents))
+                value = 1
+            elif command == "guest-file-write":
+                data = base64.b64decode(args["buf-b64"])
+                value = {"count": open_file[1].write(data), "eof": False}
+            elif command == "guest-file-read":
+                data = open_file[1].read(args["count"])
+                value = {"count": len(data), "eof": not data}
+                if data:
+                    value["buf-b64"] = base64.b64encode(data).decode()
+            elif command == "guest-file-close":
+                path, contents = open_file
+                workspace_files[path] = contents.getvalue()
+                open_file = None
+                value = {}
             else:
                 raise AssertionError(f"unexpected guest agent command {command}")
             send_json(stream, {"return": value, "id": request["id"]})
@@ -208,7 +266,15 @@ class JobLifecycle(unittest.TestCase):
         self.addCleanup(self.cleanup_children)
 
     def start_job(
-        self, scenario, timeout, gate=None, preexec_fn=None, *, cache=None, json_result=False
+        self,
+        scenario,
+        timeout,
+        gate=None,
+        preexec_fn=None,
+        *,
+        cache=None,
+        json_result=False,
+        options=(),
     ):
         events = self.root / f"{len(self.children)}.jsonl"
         events.touch()
@@ -229,7 +295,7 @@ class JobLifecycle(unittest.TestCase):
                 BINARY, "run", "--iso", str(self.iso), "--timeout", timeout,
                 *(["--base-cache", str(cache)] if cache is not None else []),
                 *(["--json"] if json_result else []),
-                "--", "job.exe", "one argument", "",
+                *options, "--", "job.exe", "one argument", "",
             ],
             env=env,
             stdout=subprocess.PIPE,
@@ -331,6 +397,58 @@ class JobLifecycle(unittest.TestCase):
                 if scenario == "large-exit":
                     self.assertIn(b"installer diagnostics", stderr)
                 self.assert_reclaimed(job)
+
+    def test_workspace_artifacts_and_job_outcomes(self):
+        artifact = "-reports/test result.log"
+        missing = "reports/missing.xml"
+        cases = [
+            ("workspace-artifact", False, 1, 23, "testFailure"),
+            ("workspace-artifact", True, 1, 23, "testFailure"),
+            ("workspace-success", True, 125, 0, "hostError"),
+        ]
+        for index, (scenario, request_missing, status, exit_code, outcome) in enumerate(cases):
+            with self.subTest(scenario=scenario, request_missing=request_missing):
+                workspace = self.root / f"test workspace {index}"
+                source = workspace / "inputs" / "fixture.dat"
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"\x00input\xff")
+                options = ["--workspace", str(workspace)]
+                if request_missing:
+                    options.append(f"--artifact={missing}")
+                options.append(f"--artifact={artifact}")
+
+                job = self.start_job(scenario, "15s", json_result=True, options=options)
+                stdout, stderr = job.communicate(timeout=15)
+                self.assertEqual(job.returncode, status, (stdout, stderr))
+                result = json.loads(stdout)
+                self.assertEqual(result["outcome"], outcome)
+                self.assertEqual(result["exitCode"], exit_code)
+                self.assertEqual(base64.b64decode(result["stdoutBase64"]), b"guest output\n")
+                self.assertEqual(base64.b64decode(result["stderrBase64"]), b"guest diagnostics\n")
+                if request_missing:
+                    self.assertIn(f"copy artifact {missing}", result["error"])
+                    self.assertFalse((workspace / missing).exists())
+                else:
+                    self.assertIsNone(result["error"])
+                self.assertEqual((workspace / artifact).read_bytes(), b"report: \x00input\xff")
+                self.assert_reclaimed(job)
+
+    def test_workspace_cannot_include_the_base_cache(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        job = self.start_job(
+            "setup-failed", "5s", cache=workspace / "base-cache", json_result=True,
+            options=("--workspace", str(workspace)),
+        )
+        stdout, stderr = job.communicate(timeout=5)
+        self.assertEqual(job.returncode, 125, (stdout, stderr))
+        result = json.loads(stdout)
+        self.assertEqual(result["outcome"], "hostError")
+        self.assertIn(
+            "workspace and Windows base cache directories must not overlap", result["error"]
+        )
+        self.assertEqual(self.events(job), [])
+        self.assert_reclaimed(job)
 
     def test_setup_timeout_reclaims_the_media_builder_and_its_descendant(self):
         job = self.start_job("prepare-timeout", "2s")

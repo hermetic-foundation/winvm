@@ -41,8 +41,9 @@ separately after the command finishes. A host operation error prints a
 `winvm:` diagnostic on stderr and returns status `125`. A guest program can
 also exit with `125`. For Windows exit codes above 255, `exec` prints the
 full code on stderr and returns the low byte, with zero mapped to 1.
-The [CI guide](ci.md) shows how to use `run` for distinct job outcomes and the
-full Windows exit code.
+When artifact collection fails, `exec` keeps a nonzero command status.
+The [CI guide](ci.md) shows how to copy files and use `run` for distinct job
+outcomes and the full Windows exit code.
 
 ## Stop and resume
 

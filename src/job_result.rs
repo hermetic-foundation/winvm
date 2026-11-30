@@ -5,7 +5,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{GuestOutput, GuestTermination};
+use crate::protocol::GuestTermination;
+use crate::vm::Execution;
 
 const TRUNCATED: &str = "the guest agent truncated command output";
 
@@ -55,10 +56,18 @@ impl JobReport {
 
     pub fn fail_cleanup(&mut self, error: anyhow::Error) {
         self.outcome = Outcome::HostError;
-        self.error = Some(match &self.error {
-            Some(previous) => format!("{previous}\n{error:#}"),
-            None => format!("{error:#}"),
-        });
+        self.append_error(error);
+    }
+
+    fn append_error(&mut self, error: anyhow::Error) {
+        let message = format!("{error:#}");
+        match &mut self.error {
+            Some(previous) => {
+                previous.push('\n');
+                previous.push_str(&message);
+            }
+            None => self.error = Some(message),
+        }
     }
 
     pub fn timeout() -> Self {
@@ -72,9 +81,12 @@ impl JobReport {
         }
     }
 
-    pub fn from_guest(output: Result<GuestOutput>) -> Self {
-        let output = match output {
-            Ok(output) => output,
+    pub fn from_execution(execution: Result<Execution>) -> Self {
+        let Execution {
+            output,
+            artifact_errors,
+        } = match execution {
+            Ok(execution) => execution,
             Err(error) => return Self::host_error(error),
         };
         let (outcome, error) = if output.truncated {
@@ -91,7 +103,7 @@ impl JobReport {
                 ),
             }
         };
-        Self {
+        let mut report = Self {
             exit_code: output.exit_code(),
             exception_code: match output.termination {
                 GuestTermination::Exited(_) => None,
@@ -101,7 +113,14 @@ impl JobReport {
             stderr_base64: Some(STANDARD.encode(&output.stderr)),
             output_truncated: output.truncated,
             ..Self::new(outcome, error)
+        };
+        if !artifact_errors.is_empty() && matches!(report.outcome, Outcome::Success) {
+            report.outcome = Outcome::HostError;
         }
+        for error in artifact_errors {
+            report.append_error(error);
+        }
+        report
     }
 
     pub fn write_json(&self, mut writer: impl Write) -> Result<()> {
@@ -134,10 +153,18 @@ impl JobReport {
     }
 }
 
-pub fn report_exec(output: GuestOutput) -> Result<u8> {
+pub fn report_exec(execution: Execution) -> Result<u8> {
+    let Execution {
+        output,
+        artifact_errors,
+    } = execution;
     write_logs(&output.stdout, &output.stderr)?;
+    for error in &artifact_errors {
+        writeln!(io::stderr(), "winvm: {error:#}")?;
+    }
     ensure!(!output.truncated, "{TRUNCATED}");
     match output.termination {
+        GuestTermination::Exited(0) if !artifact_errors.is_empty() => Ok(125),
         GuestTermination::Exited(code) => match u8::try_from(code) {
             Ok(status) => Ok(status),
             Err(_) => {

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_REPLY: u64 = 64 * 1024 * 1024;
+const FILE_CHUNK: usize = 64 * 1024;
 
 pub struct Connection {
     stream: BufReader<UnixStream>,
@@ -164,6 +165,100 @@ impl Connection {
         }
         bail!("timed out waiting for guest PID {pid}; it may still be running")
     }
+
+    pub fn upload(
+        &mut self,
+        path: &str,
+        mut source: impl Read,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.with_guest_file(path, "wb", deadline, |connection, handle| {
+            let mut buffer = vec![0; FILE_CHUNK];
+            loop {
+                let size = source.read(&mut buffer)?;
+                if size == 0 {
+                    return Ok(());
+                }
+                let mut pending = &buffer[..size];
+                while !pending.is_empty() {
+                    check_transfer_deadline(deadline)?;
+                    let reply = connection.call(
+                        "guest-file-write",
+                        json!({"handle": handle, "buf-b64": STANDARD.encode(pending)}),
+                    )?;
+                    let count = transfer_count(&reply, pending.len())?;
+                    ensure!(count > 0, "guest file write made no progress");
+                    pending = &pending[count..];
+                }
+            }
+        })
+    }
+
+    pub fn download(
+        &mut self,
+        path: &str,
+        mut target: impl Write,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.with_guest_file(path, "rb", deadline, |connection, handle| {
+            loop {
+                check_transfer_deadline(deadline)?;
+                let reply = connection.call(
+                    "guest-file-read",
+                    json!({"handle": handle, "count": FILE_CHUNK}),
+                )?;
+                let count = transfer_count(&reply, FILE_CHUNK)?;
+                let eof = reply["eof"]
+                    .as_bool()
+                    .context("missing guest file EOF flag")?;
+                let encoded = reply["buf-b64"].as_str().unwrap_or_default();
+                ensure!(
+                    encoded.len() <= FILE_CHUNK.div_ceil(3) * 4,
+                    "oversized guest file data"
+                );
+                let bytes = STANDARD.decode(encoded)?;
+                ensure!(bytes.len() == count, "invalid guest file data length");
+                target.write_all(&bytes)?;
+                if eof {
+                    return Ok(());
+                }
+                ensure!(count > 0, "guest file read made no progress");
+            }
+        })
+    }
+
+    fn with_guest_file(
+        &mut self,
+        path: &str,
+        mode: &str,
+        deadline: Option<Instant>,
+        transfer: impl FnOnce(&mut Self, i64) -> Result<()>,
+    ) -> Result<()> {
+        check_transfer_deadline(deadline)?;
+        let handle = self
+            .call("guest-file-open", json!({"path": path, "mode": mode}))?
+            .as_i64()
+            .context("guest file open did not return a handle")?;
+        let result = transfer(self, handle);
+        let close = self.call("guest-file-close", json!({"handle": handle}));
+        result.and(close.map(|_| ()))
+    }
+}
+
+fn check_transfer_deadline(deadline: Option<Instant>) -> Result<()> {
+    ensure!(
+        deadline.is_none_or(|deadline| Instant::now() < deadline),
+        "timed out transferring guest files"
+    );
+    Ok(())
+}
+
+fn transfer_count(reply: &Value, limit: usize) -> Result<usize> {
+    let count = reply["count"]
+        .as_u64()
+        .context("missing guest file byte count")?;
+    ensure!(count <= limit as u64, "invalid guest file byte count");
+    Ok(count as usize)
 }
 
 #[derive(Deserialize)]
