@@ -37,7 +37,7 @@ winvm stop
 
 You can also invoke a single command as `nix run .#windows-ci -- status --json`.
 Commit your project's `flake.lock` so teammates and CI build the same profile.
-For parallel jobs, give each job its own state directory.
+For parallel jobs, give each job its own state directory. [Run a CI job](ci.md)
 
 To test a local winvm checkout, replace the `winvm.url` value with
 `"path:/absolute/path/to/winvm"`.
