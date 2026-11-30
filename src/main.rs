@@ -64,6 +64,9 @@ enum Command {
         /// File containing the initial Windows password on one UTF-8 line.
         #[arg(long, env = "WINVM_PASSWORD_FILE")]
         password_file: Option<PathBuf>,
+        /// Open the Windows console in a local window.
+        #[arg(long)]
+        gui: bool,
         /// Wait for Windows setup, provisioning and the local account.
         #[arg(long)]
         wait: bool,
@@ -94,7 +97,10 @@ enum Command {
         force: bool,
     },
     #[command(hide = true)]
-    Supervise,
+    Supervise {
+        #[arg(long)]
+        console: bool,
+    },
     #[command(hide = true)]
     RunOwner {
         #[arg(long)]
@@ -218,6 +224,7 @@ fn run() -> Result<u8> {
             base_cache,
             iso,
             password_file,
+            gui,
             wait,
             timeout,
         } => vm::up(
@@ -225,6 +232,7 @@ fn run() -> Result<u8> {
             base_cache.as_deref(),
             iso.as_deref(),
             password_file.as_deref(),
+            gui,
             wait,
             timeout,
         )?,
@@ -253,7 +261,9 @@ fn run() -> Result<u8> {
             )?);
         }
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
-        Command::Supervise => vm::supervise(&instance).context("VM supervisor")?,
+        Command::Supervise { console } => {
+            vm::supervise(&instance, console).context("VM supervisor")?
+        }
         Command::CreatePasswordFile { .. }
         | Command::Run { .. }
         | Command::RunOwner { .. }

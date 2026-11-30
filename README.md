@@ -2,8 +2,9 @@
 
 Run PowerShell on Windows 11 Enterprise LTSC 2024 from an x86-64 Linux host.
 `winvm` installs Windows unattended on QEMU/KVM with a local administrator
-account. The guest runs headless with networking disabled. You control it from
-your Linux shell without signing in to Windows or creating a Microsoft account.
+account. The VM starts headless by default, and the guest has networking
+disabled. You can run commands from your Linux shell without signing in to
+Windows or creating a Microsoft account.
 
 ## Run a job in a fresh VM
 
@@ -43,7 +44,7 @@ packages.x86_64-linux.windows-ci = winvm.lib.mkVM {
 `nix shell .#windows-ci` gives your project the configured `winvm` command.
 [Complete flake example and options](docs/user/flake.md)
 
-- [Manage a VM, use a local ISO, and inspect its state](docs/user/operate.md)
+- [Manage a VM, use a local ISO, and open the Windows console](docs/user/operate.md)
 - [Troubleshoot startup, timeouts, and provisioning](docs/user/troubleshooting.md)
 
 ## Contribute
