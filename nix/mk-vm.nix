@@ -47,6 +47,8 @@ let
         ../Cargo.toml
         ../Cargo.lock
         ../src
+        ../tests/password-file-tty.rs
+        ../tests/support/temp_dir.rs
       ];
     };
     cargoLock.lockFile = ../Cargo.lock;

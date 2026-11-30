@@ -24,7 +24,6 @@
               nativeBuildInputs = [
                 winvm
                 pkgs.jq
-                pkgs.python3
               ];
             }
             ''
@@ -53,7 +52,6 @@
                 exit 1
               fi
               test ! -e "$TMPDIR/invalid"
-              python3 ${./tests/password-file-tty.py} "$(command -v winvm)"
               touch "$out"
             '';
         installMedia =
