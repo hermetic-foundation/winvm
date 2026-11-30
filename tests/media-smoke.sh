@@ -61,6 +61,12 @@ expect_failure() {
 }
 expect_failure 'existing outputs' "$builder" "$work/source.iso" "$work/output" winvm "$work/password" "$image_name"
 mkdir "$work/rejected"
+printf '%s\n' '<WIM><IMAGE INDEX="1"><NAME>Fixture<NESTED/></NAME><WINDOWS><ARCH>9</ARCH></WINDOWS></IMAGE></WIM>' >"$work/wim.xml"
+expect_failure 'markup in WIM image name' "$assets/winvm-media" check-image "$work/wim.xml" Fixture ''
+grep -q 'expected image name must match exactly one' "$work/failure.err"
+printf '%s\n' '<WIM><IMAGE INDEX="1"><NAME>Fixture</NAME><WINDOWS><ARCH>9<NESTED/></ARCH></WINDOWS></IMAGE></WIM>' >"$work/wim.xml"
+expect_failure 'markup in WIM architecture' "$assets/winvm-media" check-image "$work/wim.xml" Fixture ''
+grep -q 'selected installation image is not x64' "$work/failure.err"
 expect_failure 'wrong ISO digest' env WINVM_EXPECTED_ISO_SHA256="$(printf '%064d' 0)" \
     "$builder" "$work/source.iso" "$work/rejected" winvm "$work/password" "$image_name"
 grep -q 'Windows ISO SHA-256 does not match' "$work/failure.err"
