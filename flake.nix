@@ -62,7 +62,6 @@
               nativeBuildInputs = with pkgs; [
                 _7zz
                 bash
-                perl
                 powershell
                 wimlib
                 xorriso

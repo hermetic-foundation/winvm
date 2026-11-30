@@ -85,7 +85,8 @@ expect_failure 'reserved account' "$builder" "$work/source.iso" "$work/rejected"
 cp "$work/source.iso" "$work/bad-catalog.iso"
 printf '\0\0' | dd of="$work/bad-catalog.iso" bs=1 seek="$((catalog_lba * 2048 + 28))" conv=notrunc status=none
 bad_hash=$(sha256sum "$work/bad-catalog.iso")
-expect_failure 'catalog checksum' perl "$assets/patch-efi.pl" "$work/bad-catalog.iso" "$work/tree/efi/microsoft/boot/efisys.bin" "$work/tree/efi/microsoft/boot/efisys_noprompt.bin"
+expect_failure 'catalog checksum' "$assets/winvm-media" patch-efi "$work/bad-catalog.iso" "$efi_dir/efisys.bin" "$efi_dir/efisys_noprompt.bin"
+grep -q 'invalid El Torito validation entry or checksum' "$work/failure.err"
 [[ $(sha256sum "$work/bad-catalog.iso") = "$bad_hash" ]]
 expect_failure 'catalog rejection through CLI' "$builder" "$work/bad-catalog.iso" "$work/rejected" winvm "$work/password" "$image_name"
 [[ ! -e $work/rejected/setup.iso && ! -e $work/rejected/answer.iso ]]

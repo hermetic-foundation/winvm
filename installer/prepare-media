@@ -19,7 +19,7 @@ provision=${6-}
 alternate_image=${7-}
 assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
-for tool in perl xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln cmp; do
+for tool in xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln cmp; do
     command -v "$tool" >/dev/null || fail "required tool not found: $tool"
 done
 if command -v 7zz >/dev/null; then
@@ -97,7 +97,7 @@ extract "${media_paths[2]}" "$stage/install.wim"
 wimlib-imagex info "$stage/install.wim" --extract-xml="$stage/wim.xml" >"$stage/wim.log" 2>&1 || fail 'cannot read installation WIM/ESD metadata'
 image_name=$("$assets/winvm-media" check-image "$stage/wim.xml" "$image_name" "$alternate_image")
 rm -f -- "$stage/install.wim" "$stage/wim.xml"
-perl "$assets/patch-efi.pl" "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
+"$assets/winvm-media" patch-efi "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
 
 printf 'prepare-media: creating private answer media\n' >&2
 "$assets/winvm-media" render-answer "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"

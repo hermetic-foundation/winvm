@@ -1,4 +1,5 @@
 mod answer;
+mod efi;
 mod listing;
 mod wim;
 
@@ -41,6 +42,9 @@ fn run() -> Result<()> {
             out.write_all(selected.as_bytes())?;
             out.flush()?;
             Ok(())
+        }
+        [command, iso, original, replacement] if command == "patch-efi" => {
+            efi::patch(Path::new(iso), Path::new(original), Path::new(replacement))
         }
         _ => bail!("invalid media helper arguments"),
     }
