@@ -57,3 +57,7 @@ commands inside that shell.
 
 Next time, open the same package shell and run `winvm up --wait`. The VM
 boots its existing disk and uses the local account created on the first run.
+The SSH command above follows `main`. For an instance you plan to keep, pin
+the package in your project's [flake lock](flake.md) before installing.
+
+- [Configure a downstream flake](flake.md)
