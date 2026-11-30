@@ -19,12 +19,15 @@
       };
       checks.${system} = {
         winvm =
-          pkgs.runCommand "winvm-check"
+          pkgs.runCommandCC "winvm-check"
             {
-              nativeBuildInputs = [
+              inherit (winvm.cli) src cargoDeps;
+              nativeBuildInputs = with pkgs; [
                 winvm
-                pkgs.jq
-                pkgs.python3
+                jq
+                cargo
+                rustc
+                rustPlatform.cargoSetupHook
               ];
             }
             ''
@@ -53,7 +56,11 @@
                 exit 1
               fi
               test ! -e "$TMPDIR/invalid"
-              python3 ${./tests/password-file-tty.py} "$(command -v winvm)"
+
+              unpackPhase
+              cd "$sourceRoot"
+              patchPhase
+              WINVM_TEST_BINARY=${winvm}/bin/winvm cargo test --locked --offline --test password-file-tty
               touch "$out"
             '';
         installMedia =
@@ -62,7 +69,6 @@
               nativeBuildInputs = with pkgs; [
                 _7zz
                 bash
-                perl
                 powershell
                 wimlib
                 xorriso

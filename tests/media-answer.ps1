@@ -24,7 +24,7 @@ if ($hide.InnerText -ne 'true') { throw 'Online account screens must be hidden.'
 $path = Select-One '//u:settings[@pass="specialize"]/u:component[@name="Microsoft-Windows-Deployment"]/u:RunSynchronous/u:RunSynchronousCommand/u:Path'
 if ($path.InnerText.Length -gt 259 -or $path.InnerText -notmatch 'WINVM' -or $path.InnerText -notmatch 'bootstrap.ps1.*-Stage') { throw 'Specialize staging command assertion failed.' }
 $launcher = [System.IO.File]::ReadAllText((Join-Path (Split-Path $XmlPath) 'SetupComplete.cmd'))
-if ($launcher -notmatch 'bootstrap.ps1' -or $launcher -match '-Stage' -or $launcher -match '(?<!\r)\n') { throw 'SetupComplete launcher assertion failed.' }
+if ($launcher -notmatch '\A@powershell\.exe [^\r\n]*bootstrap\.ps1[^\r\n]*\r\n\z' -or $launcher -match '-Stage') { throw 'SetupComplete launcher assertion failed.' }
 $disk = Select-One '//u:DiskConfiguration/u:Disk'
 if ($disk.DiskID -ne '0' -or $disk.WillWipeDisk -ne 'true') { throw 'Disk target assertion failed.' }
 $partitions = @($disk.CreatePartitions.CreatePartition)

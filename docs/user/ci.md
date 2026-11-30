@@ -56,7 +56,7 @@ tools. Set the cache path before the job command.
 
 ```bash
 base_cache="${XDG_CACHE_HOME:-$HOME/.cache}/winvm/bases"
-exec winvm run --base-cache "$base_cache" --timeout 65m -- cmd.exe /c ver
+exec winvm run --base-cache "$base_cache" --timeout 65m -- powershell.exe -NoProfile -Command '[Environment]::OSVersion.VersionString'
 ```
 
 Keep the same cache path on the KVM runner across jobs. The cache and each

@@ -19,7 +19,7 @@ provision=${6-}
 alternate_image=${7-}
 assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
-for tool in perl xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln; do
+for tool in xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln cmp; do
     command -v "$tool" >/dev/null || fail "required tool not found: $tool"
 done
 if command -v 7zz >/dev/null; then
@@ -84,7 +84,8 @@ cp --reflink=auto --sparse=always -- "$iso" "$stage/setup.iso"
 chmod 600 -- "$stage/setup.iso"
 verify_digest "$stage/setup.iso" "${WINVM_EXPECTED_ISO_SHA256:-}" 'Windows ISO'
 "$sevenzip" l -slt -ba -- "$stage/setup.iso" >"$stage/listing" 2>"$stage/extract.log" || fail 'cannot inspect source ISO (ISO9660/UDF support required)'
-mapfile -d '' -t media_paths < <(perl "$assets/media-paths.pl" "$stage/listing")
+"$assets/winvm-media" media-paths "$stage/listing" >"$stage/media-paths"
+mapfile -d '' -t media_paths <"$stage/media-paths"
 (( ${#media_paths[@]} == 3 )) || fail 'source must contain unique efisys.bin, efisys_noprompt.bin, and sources/install.wim (or install.esd)'
 extract() {
     "$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/setup.iso" "$1" >"$2" 2>"$stage/extract.log" || fail 'failed to extract required source-media asset'
@@ -94,15 +95,15 @@ extract "${media_paths[0]}" "$stage/efisys.bin"
 extract "${media_paths[1]}" "$stage/efisys_noprompt.bin"
 extract "${media_paths[2]}" "$stage/install.wim"
 wimlib-imagex info "$stage/install.wim" --extract-xml="$stage/wim.xml" >"$stage/wim.log" 2>&1 || fail 'cannot read installation WIM/ESD metadata'
-image_name=$(perl "$assets/check-image.pl" "$stage/wim.xml" "$image_name" "$alternate_image")
+image_name=$("$assets/winvm-media" check-image "$stage/wim.xml" "$image_name" "$alternate_image")
 rm -f -- "$stage/install.wim" "$stage/wim.xml"
-perl "$assets/patch-efi.pl" "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
+"$assets/winvm-media" patch-efi "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
 
 printf 'prepare-media: creating private answer media\n' >&2
-# The password is read only inside Perl, never by the shell or a command argument.
-perl "$assets/render-answer.pl" "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
+"$assets/winvm-media" render-answer "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
 cp -- "$assets/bootstrap.ps1" "$stage/answer/bootstrap.ps1"
-perl -pe 's/\r?\n/\r\n/g' "$assets/SetupComplete.cmd" >"$stage/answer/SetupComplete.cmd"
+launcher=$(<"$assets/SetupComplete.cmd")
+printf '%s\r\n' "${launcher%$'\r'}" >"$stage/answer/SetupComplete.cmd"
 if [[ -n $provision ]]; then
     cp -- "$provision" "$stage/answer/provision.ps1"
     verify_digest "$stage/answer/provision.ps1" "${WINVM_EXPECTED_PROVISION_SHA256:-}" 'provisioning script'
@@ -112,8 +113,7 @@ xorriso -as mkisofs -quiet -iso-level 3 -J -joliet-long -r -V WINVM \
     -o "$stage/answer.iso" "$stage/answer" >"$stage/answer.log" 2>&1 || fail 'could not create answer ISO'
 chmod 600 -- "$stage/answer.iso"
 "$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/answer.iso" Autounattend.xml >"$stage/answer-check.xml" 2>"$stage/extract.log" || fail 'could not verify answer ISO'
-perl -e 'local $/; open my $a, "<:raw", $ARGV[0] or die "answer read failed\n"; open my $b, "<:raw", $ARGV[1] or die "answer read failed\n"; die "answer ISO round-trip failed\n" unless <$a> eq <$b>;' \
-    "$stage/answer/Autounattend.xml" "$stage/answer-check.xml"
+cmp -s -- "$stage/answer/Autounattend.xml" "$stage/answer-check.xml" || fail 'answer ISO round-trip failed'
 
 ln -T -- "$stage/setup.iso" "$output/setup.iso"
 published_setup=true

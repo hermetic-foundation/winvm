@@ -9,6 +9,7 @@ Enter the development shell and run the Rust checks for your checkout.
 ```sh
 nix develop
 cargo fmt --check
+cargo fmt --manifest-path media/Cargo.toml --check
 cargo test --locked
 ```
 
@@ -19,8 +20,9 @@ nix flake check -L
 ```
 
 The CLI check reads `status --json` for a fresh, stopped instance and exercises
-password-file creation. The installer check builds a synthetic ISO and verifies
-the EFI patch, unattended answers, password handling, and PowerShell
+password-file creation, including entry on a pseudoterminal. The installer
+check builds a synthetic ISO and verifies the EFI patch, unattended answers,
+password handling, and PowerShell
 provisioning. Both checks run without a Windows ISO or access to `/dev/kvm`.
 [Flake checks](../../flake.nix) · [Media test](../../tests/media-smoke.sh)
 
@@ -31,12 +33,11 @@ serial port. [Guest-tools disc](../../nix/guest-tools.nix)
 
 ## Test job isolation and cleanup
 
-Run the lifecycle tests on Linux with Python 3 and access to `/dev/kvm`.
+Run the lifecycle tests on Linux with read and write access to `/dev/kvm`.
 The tests use simulated VM processes and need no Windows ISO.
 
 ```sh
-nix develop -c cargo build --locked
-python3 tests/job-lifecycle.py target/debug/winvm
+nix develop -c cargo test --locked --features job-lifecycle-tests --test job-lifecycle
 ```
 
 ## Test a Windows installation on KVM
@@ -101,5 +102,6 @@ stay in their own overlays.
 | Per-instance disk, media, and profile | [Instance management](../../src/instance.rs) |
 | Prepared bases and job overlays | [Base cache](../../src/base.rs) |
 | QEMU startup, readiness, shutdown, and guest commands | [VM lifecycle](../../src/vm.rs) and [QEMU protocol clients](../../src/protocol.rs) |
-| Unattended setup and guest provisioning | [Media builder](../../installer/prepare-media), [answer template](../../installer/Autounattend.xml.in), and [Windows bootstrap](../../installer/bootstrap.ps1) |
+| Install media and unattended answers | [Media builder](../../installer/prepare-media), [Rust media helper](../../media/src/main.rs), and [answer template](../../installer/Autounattend.xml.in) |
+| Guest provisioning | [Windows bootstrap](../../installer/bootstrap.ps1) |
 | Downstream flake options, runtime dependencies, and VirtIO media | [Package builder](../../nix/mk-vm.nix) and [guest-tools ISO](../../nix/guest-tools.nix) |

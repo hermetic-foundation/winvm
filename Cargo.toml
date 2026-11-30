@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 
+[features]
+job-lifecycle-tests = []
+
+[[test]]
+name = "job-lifecycle"
+harness = false
+required-features = ["job-lifecycle-tests"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
