@@ -13,21 +13,15 @@ printf '%s\n' 'Synthetic & < > " quote apostrophe '\'' café 密码' >"$work/pas
 printf '%s\n' 'Write-Output "synthetic provisioning"' >"$work/provision.ps1"
 image_name='Windows 11 Enterprise LTSC 2024 & fixture'
 wimlib-imagex capture "$work/root" "$work/tree/sources/install.wim" "$image_name" --compress=none --no-acls --image-property WINDOWS/ARCH=9 >"$work/wim.log" 2>&1
-perl -e '
-    my $dir = $ARGV[0];
-    for my $variant ("", "_noprompt") {
-        my $data = "\0" x 1474560;
-        substr($data, 0, 11) = "\xeb\x3c\x90MSDOS5.0";
-        substr($data, 11, 2) = pack("v", 512);
-        substr($data, 19, 2) = pack("v", 2880);
-        substr($data, 510, 2) = "\x55\xaa";
-        substr($data, 512, length($variant) + 10) = "fixtureEFI" . $variant;
-        open my $f, ">:raw", "$dir/efi/microsoft/boot/efisys$variant.bin" or die;
-        print {$f} $data;
-    }
-    open my $bios, ">:raw", "$dir/boot/etfsboot.com" or die;
-    print {$bios} "\0" x 4096;
-' "$work/tree"
+efi_dir="$work/tree/efi/microsoft/boot"
+for variant in '' _noprompt; do
+    efi_image="$efi_dir/efisys$variant.bin"
+    printf '\xeb\x3c\x90MSDOS5.0\x00\x02' >"$efi_image"
+    printf '\x40\x0b' | dd of="$efi_image" bs=1 seek=19 conv=notrunc status=none
+    printf '%b%s' '\x55\xaa' "fixtureEFI$variant" | dd of="$efi_image" bs=1 seek=510 conv=notrunc status=none
+    truncate -s 1474560 "$efi_image"
+done
+truncate -s 4096 "$work/tree/boot/etfsboot.com"
 xorriso -as mkisofs -quiet -iso-level 3 -J -R -V SYNTHETIC \
     -b boot/etfsboot.com -no-emul-boot -boot-load-size 8 -eltorito-alt-boot \
     -e efi/microsoft/boot/efisys.bin -no-emul-boot -boot-load-size 1 \
@@ -47,18 +41,15 @@ cmp "$assets/bootstrap.ps1" "$work/unpacked/bootstrap.ps1"
 cmp "$assets/run-provision.ps1" "$work/unpacked/run-provision.ps1"
 cmp "$work/provision.ps1" "$work/unpacked/provision.ps1"
 xorriso -indev "$work/output/answer.iso" -pvd_info >"$work/pvd" 2>&1
-perl -0777 -e 'die "answer volume label failed\n" unless <> =~ /Volume [Ii]d\s*:\s*\x27WINVM\x27/;' "$work/pvd"
-perl -e '
-    use strict; use warnings;
-    sub slurp { open my $f, "<:raw", $_[0] or die; local $/; return <$f>; }
-    my ($original, $patched, $replacement) = map { slurp($_) } @ARGV;
-    my $boot = substr($original, 17 * 2048, 2048);
-    my $catalog = unpack("V", substr($boot, 71, 4)) * 2048;
-    my $efi = unpack("V", substr($original, $catalog + 96 + 8, 4)) * 2048;
-    die "EFI-only patch failed\n" unless $efi > 0 && substr($patched, $efi, length($replacement)) eq $replacement;
-    substr($original, $efi, length($replacement)) = $replacement;
-    die "bytes outside EFI boot image changed\n" unless $original eq $patched;
-' "$work/source.iso" "$work/output/setup.iso" "$work/tree/efi/microsoft/boot/efisys_noprompt.bin"
+grep -Eq "Volume [Ii]d[[:space:]]*:[[:space:]]*'WINVM'" "$work/pvd"
+
+xorriso -indev "$work/source.iso" -report_el_torito plain >"$work/boot-report" 2>"$work/iso.log"
+catalog_lba=$(awk '/^El Torito catalog +:/ { print $5 }' "$work/boot-report")
+efi_lba=$(awk '/^El Torito boot img +:/ && $7 == "UEFI" { print $NF }' "$work/boot-report")
+[[ $catalog_lba =~ ^[1-9][0-9]*$ && $efi_lba =~ ^[1-9][0-9]*$ ]]
+cp "$work/source.iso" "$work/expected.iso"
+dd if="$efi_dir/efisys_noprompt.bin" of="$work/expected.iso" bs=2048 seek="$efi_lba" conv=notrunc status=none
+cmp "$work/expected.iso" "$work/output/setup.iso"
 
 expect_failure() {
     local label=$1
@@ -92,7 +83,7 @@ expect_failure 'invalid account' "$builder" "$work/source.iso" "$work/rejected" 
 expect_failure 'reserved account' "$builder" "$work/source.iso" "$work/rejected" None "$work/password" "$image_name"
 
 cp "$work/source.iso" "$work/bad-catalog.iso"
-perl -e 'open my $f, "+<:raw", $ARGV[0] or die; seek($f, 17 * 2048 + 71, 0) or die; read($f, my $lba, 4) == 4 or die; seek($f, unpack("V", $lba) * 2048 + 28, 0) or die; print {$f} "\0\0";' "$work/bad-catalog.iso"
+printf '\0\0' | dd of="$work/bad-catalog.iso" bs=1 seek="$((catalog_lba * 2048 + 28))" conv=notrunc status=none
 bad_hash=$(sha256sum "$work/bad-catalog.iso")
 expect_failure 'catalog checksum' perl "$assets/patch-efi.pl" "$work/bad-catalog.iso" "$work/tree/efi/microsoft/boot/efisys.bin" "$work/tree/efi/microsoft/boot/efisys_noprompt.bin"
 [[ $(sha256sum "$work/bad-catalog.iso") = "$bad_hash" ]]
@@ -104,7 +95,7 @@ mkdir "$work/minimal"
 7zz x -so -- "$work/minimal/answer.iso" Autounattend.xml >"$work/minimal-answer.xml"
 cmp "$work/unpacked/Autounattend.xml" "$work/minimal-answer.xml"
 7zz l -slt -ba -- "$work/minimal/answer.iso" >"$work/minimal-list"
-if perl -0777 -e 'exit(<> =~ /^Path = (?:provision|run-provision)\.ps1$/m ? 0 : 1)' "$work/minimal-list"; then
+if grep -Eq '^Path = (provision|run-provision)\.ps1$' "$work/minimal-list"; then
     printf 'test-media: unexpected optional provision assets\n' >&2
     exit 1
 fi
