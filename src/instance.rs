@@ -1,11 +1,12 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -13,13 +14,52 @@ use serde::Deserialize;
 const LTSC_IMAGE: &str = "Windows 11 Enterprise LTSC";
 const EVALUATION_IMAGE: &str = "Windows 11 Enterprise LTSC 2024 Evaluation";
 
-struct InstallMedia<'a> {
-    path: PathBuf,
-    image_name: &'a str,
-    alternate_image: Option<&'a str>,
+pub struct InstallMedia<'a> {
+    local_iso: Option<PathBuf>,
+    pub image_name: &'a str,
+    pub alternate_image: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
+impl InstallMedia<'_> {
+    pub fn sha256(&self) -> Result<String> {
+        match &self.local_iso {
+            Some(path) => sha256_file(path).context("hash the Windows ISO"),
+            None => digest(
+                Command::new(evaluation_fetcher()?)
+                    .arg("--print-sha256")
+                    .output()
+                    .context("read the pinned evaluation ISO SHA-256")?,
+            ),
+        }
+    }
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let output = Command::new("sha256sum")
+        .args(["--zero", "--"])
+        .arg(path)
+        .output()
+        .with_context(|| format!("run sha256sum for {}", path.display()))?;
+    digest(output)
+}
+
+pub struct InstallDigests<'a> {
+    pub iso: Option<&'a str>,
+    pub provision: Option<&'a str>,
+}
+
+pub fn digest(output: Output) -> Result<String> {
+    ensure!(
+        output.status.success(),
+        "SHA-256 command failed ({})",
+        output.status
+    );
+    let hash = output.stdout.get(..64).context("incomplete SHA-256")?;
+    ensure!(hash.iter().all(u8::is_ascii_hexdigit), "invalid SHA-256");
+    Ok(std::str::from_utf8(hash)?.to_ascii_lowercase())
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub name: String,
@@ -76,22 +116,7 @@ pub struct Instance {
 
 impl Instance {
     pub fn open(dir: &Path, profile: Profile, profile_bytes: Vec<u8>) -> Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("create state directory {}", dir.display()))?;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)
-            .with_context(|| format!("open state directory {}", dir.display()))?;
-        let metadata = directory.metadata()?;
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-            "state directory {} must be owned by the current user and private (chmod 700)",
-            dir.display()
-        );
+        let directory = open_private_directory(dir)?;
         let dir = dir.canonicalize()?;
         let instance = Self {
             dir,
@@ -101,6 +126,14 @@ impl Instance {
         };
         instance.check_profile()?;
         Ok(instance)
+    }
+
+    pub fn open_related(&self, dir: &Path) -> Result<Self> {
+        Self::open(dir, self.profile.clone(), self.profile_bytes.clone())
+    }
+
+    pub fn profile_bytes(&self) -> &[u8] {
+        &self.profile_bytes
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -120,15 +153,7 @@ impl Instance {
     }
 
     pub fn lockfile(&self, name: &str) -> Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .truncate(false)
-            .open(self.path(name))
-            .with_context(|| format!("open {name} in {}", self.dir.display()))
+        lockfile(&self.path(name))
     }
 
     pub fn check_profile(&self) -> Result<()> {
@@ -149,7 +174,7 @@ impl Instance {
     }
 
     pub fn installed(&self) -> Result<bool> {
-        Ok(self.path("installed").try_exists()?)
+        Ok(self.path("installed").try_exists()? || self.machine_path("installed").try_exists()?)
     }
 
     pub fn mark_installed(&self) -> Result<()> {
@@ -159,7 +184,7 @@ impl Instance {
         Ok(())
     }
 
-    fn install_media(&self, iso: Option<&Path>) -> Result<InstallMedia<'_>> {
+    pub fn install_media(&self, iso: Option<&Path>) -> Result<InstallMedia<'_>> {
         let Some(iso) = iso else {
             ensure!(
                 self.profile.iso_sha256.is_none()
@@ -170,28 +195,15 @@ impl Instance {
                 "provide --iso for this flake profile's installation media"
             );
             return Ok(InstallMedia {
-                path: evaluation_iso()?,
+                local_iso: None,
                 image_name: EVALUATION_IMAGE,
                 alternate_image: None,
             });
         };
         let iso = iso.canonicalize().context("resolve the Windows ISO")?;
         ensure!(iso.is_file(), "Windows ISO must be a regular file");
-        if let Some(expected) = &self.profile.iso_sha256 {
-            let output = Command::new("sha256sum")
-                .args(["--zero", "--"])
-                .arg(&iso)
-                .output()
-                .context("hash the Windows ISO")?;
-            ensure!(output.status.success(), "could not hash the Windows ISO");
-            let digest = output.stdout.get(..64).context("incomplete ISO hash")?;
-            ensure!(
-                digest.eq_ignore_ascii_case(expected.as_bytes()),
-                "Windows ISO SHA-256 does not match the flake profile"
-            );
-        }
         Ok(InstallMedia {
-            path: iso,
+            local_iso: Some(iso),
             image_name: &self.profile.image_name,
             alternate_image: (self.profile.image_name == LTSC_IMAGE
                 && self.profile.iso_sha256.is_none())
@@ -200,13 +212,31 @@ impl Instance {
     }
 
     pub fn prepare(&self, iso: Option<&Path>, password_file: &Path) -> Result<()> {
+        let media = self.install_media(iso)?;
+        self.prepare_install(
+            &media,
+            password_file,
+            InstallDigests {
+                iso: self.profile.iso_sha256.as_deref(),
+                provision: None,
+            },
+        )
+    }
+
+    pub fn prepare_install(
+        &self,
+        media: &InstallMedia<'_>,
+        password_file: &Path,
+        digests: InstallDigests<'_>,
+    ) -> Result<()> {
         ensure!(!self.prepared()?, "instance was already prepared");
         let password = read_password(password_file)?;
-        let media = self.install_media(iso)?;
+        let iso = match &media.local_iso {
+            Some(path) => path.clone(),
+            None => evaluation_iso()?,
+        };
 
-        let staging = self.path("preparing");
-        remove_if_present(&staging)?;
-        let staging = Staging::new(staging)?;
+        let staging = self.stage_machine()?;
         let secret = staging.path.join("password");
         File::options()
             .write(true)
@@ -214,9 +244,19 @@ impl Instance {
             .mode(0o600)
             .open(&secret)?
             .write_all(&password)?;
-        let media_builder = env::var_os("WINVM_PREPARE_MEDIA").context("missing installer tool")?;
-        let status = Command::new(media_builder)
-            .arg(media.path)
+        let mut command = Command::new(installer()?);
+        for (name, digest) in [
+            ("WINVM_EXPECTED_ISO_SHA256", digests.iso),
+            ("WINVM_EXPECTED_PROVISION_SHA256", digests.provision),
+        ] {
+            if let Some(digest) = digest {
+                command.env(name, digest);
+            } else {
+                command.env_remove(name);
+            }
+        }
+        let status = command
+            .arg(iso)
             .arg(&staging.path)
             .arg(&self.profile.local_user)
             .arg(&secret)
@@ -248,15 +288,67 @@ impl Instance {
         fs::copy(&self.profile.variables_ms, &vars).context("copy UEFI variables template")?;
         fs::set_permissions(&vars, fs::Permissions::from_mode(0o600))?;
         fs::create_dir(staging.path.join("tpm"))?;
-        fs::write(
-            staging.path.join("uuid"),
-            fs::read("/proc/sys/kernel/random/uuid").context("generate the VM UUID")?,
-        )?;
+        fs::write(staging.path.join("uuid"), new_uuid()?)?;
         fs::write(staging.path.join("profile.json"), &self.profile_bytes)?;
+        self.publish_machine(staging)
+    }
+
+    pub fn stage_machine(&self) -> Result<Staging> {
+        let path = self.path("preparing");
+        remove_if_present(&path)?;
+        Staging::new(path)
+    }
+
+    pub fn publish_machine(&self, staging: Staging) -> Result<()> {
         fs::rename(&staging.path, self.path("machine")).context("publish the prepared VM state")?;
         self.directory.sync_all()?;
         Ok(())
     }
+}
+
+pub fn open_private_directory(dir: &Path) -> Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create private directory {}", dir.display()))?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .with_context(|| format!("open private directory {}", dir.display()))?;
+    let metadata = directory.metadata()?;
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        "directory {} must be owned by the current user and private (chmod 700)",
+        dir.display()
+    );
+    Ok(directory)
+}
+
+pub fn lockfile(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+pub fn installer() -> Result<OsString> {
+    env::var_os("WINVM_PREPARE_MEDIA").context("missing installer tool")
+}
+
+fn evaluation_fetcher() -> Result<OsString> {
+    env::var_os("WINVM_FETCH_EVALUATION_ISO")
+        .context("missing packaged evaluation ISO fetcher. Supply a local ISO with --iso")
+}
+
+fn new_uuid() -> Result<String> {
+    fs::read_to_string("/proc/sys/kernel/random/uuid").context("generate the VM UUID")
 }
 
 fn evaluation_iso() -> Result<PathBuf> {
@@ -268,9 +360,7 @@ fn evaluation_iso() -> Result<PathBuf> {
     let iso = cache
         .join("winvm/media")
         .join("Windows11EnterpriseLTSC2024-Eval-x64-en-us.iso");
-    let fetcher = env::var_os("WINVM_FETCH_EVALUATION_ISO")
-        .context("missing packaged evaluation ISO fetcher. Supply a local ISO with --iso")?;
-    let status = Command::new(fetcher)
+    let status = Command::new(evaluation_fetcher()?)
         .arg(&iso)
         .status()
         .context("fetch Microsoft evaluation ISO")?;
@@ -317,14 +407,18 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-struct Staging {
-    path: PathBuf,
+pub struct Staging {
+    pub path: PathBuf,
 }
 
 impl Staging {
     fn new(path: PathBuf) -> Result<Self> {
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self { path })
+    }
+
+    pub fn for_base(parent: &Path) -> Result<Self> {
+        Self::new(parent.join(format!("build-{}", new_uuid()?.trim())))
     }
 }
 

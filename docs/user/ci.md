@@ -72,6 +72,35 @@ directory on the runner with mode `0700` and the runner user as owner. Plain
 `winvm up` installs Windows on each fresh job disk. Keep the job directory
 private. The disk and the answer ISO created during setup can contain credentials.
 
+## Reuse a prepared Windows installation
+
+If your pinned package lists `--base-cache` in `winvm up --help`, you can
+reuse an installation and its provisioned tools. Replace the `winvm up` line
+in the CI script with these lines.
+
+```bash
+base_cache="${XDG_CACHE_HOME:-$HOME/.cache}/winvm/bases"
+winvm up --base-cache "$base_cache" --wait --timeout 60m
+```
+
+Keep the same cache path on the KVM runner across jobs. Keep using a fresh
+`WINVM_STATE_DIR` for each job. The cache and job state are private to the
+runner account.
+
+On a cache miss, one job installs Windows, runs provisioning, and waits for a
+clean shutdown before publishing the base. Other jobs with the same key wait
+for it, then boot their own qcow2 overlays and private copies of the base's
+UEFI variables and TPM state. The key includes the ISO SHA-256, image
+selection, Nix profile, provisioning script, and packaged installer.
+
+For a local ISO, pass the same `--iso` to jobs using the base. A cached
+installation from the managed evaluation ISO can boot without the ISO file.
+The initial Windows account, password, and machine identity come from the
+base. The password file is required only to build a base.
+
+Keep the base at its original path until every overlay that uses it has been
+removed. The cleanup trap removes each job's state after its VM stops.
+
 ## Run your project's check
 
 Replace the PowerShell command with a check that runs inside Windows. The

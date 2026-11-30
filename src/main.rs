@@ -1,3 +1,4 @@
+mod base;
 mod instance;
 mod protocol;
 mod vm;
@@ -5,7 +6,7 @@ mod vm;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -22,6 +23,9 @@ struct Cli {
 enum Command {
     /// Install a new VM or start an existing VM.
     Up {
+        /// Reuse an installed Windows base from this private runner cache.
+        #[arg(long)]
+        base_cache: Option<PathBuf>,
         /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
         #[arg(long)]
         iso: Option<PathBuf>,
@@ -70,19 +74,30 @@ fn duration(value: &str) -> std::result::Result<Duration, String> {
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     let (profile, profile_bytes) = instance::Profile::load()?;
-    let dir = match cli.state_dir {
-        Some(dir) => dir,
-        None => instance::default_directory(&profile.name)?,
+    let dir = match (&cli.command, cli.state_dir) {
+        (_, Some(dir)) => dir,
+        (
+            Command::Up {
+                base_cache: Some(_),
+                ..
+            },
+            None,
+        ) => {
+            bail!("--base-cache requires --state-dir or WINVM_STATE_DIR for this job")
+        }
+        (_, None) => instance::default_directory(&profile.name)?,
     };
     let instance = instance::Instance::open(&dir, profile, profile_bytes)?;
     match cli.command {
         Command::Up {
+            base_cache,
             iso,
             password_file,
             wait,
             timeout,
         } => vm::up(
             &instance,
+            base_cache.as_deref(),
             iso.as_deref(),
             password_file.as_deref(),
             wait,

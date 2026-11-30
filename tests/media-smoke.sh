@@ -33,7 +33,10 @@ xorriso -as mkisofs -quiet -iso-level 3 -J -R -V SYNTHETIC \
     -e efi/microsoft/boot/efisys.bin -no-emul-boot -boot-load-size 1 \
     -o "$work/source.iso" "$work/tree" >"$work/iso.log" 2>&1
 source_hash=$(sha256sum "$work/source.iso")
-"$builder" "$work/source.iso" "$work/output" 'win&vm' "$work/password" "$image_name" "$work/provision.ps1" >"$work/stdout" 2>"$work/stderr"
+provision_hash=$(sha256sum "$work/provision.ps1")
+WINVM_EXPECTED_ISO_SHA256=${source_hash%% *} \
+    WINVM_EXPECTED_PROVISION_SHA256=${provision_hash%% *} \
+    "$builder" "$work/source.iso" "$work/output" 'win&vm' "$work/password" "$image_name" "$work/provision.ps1" >"$work/stdout" 2>"$work/stderr"
 [[ $(sha256sum "$work/source.iso") = "$source_hash" ]]
 [[ ! -s $work/stdout ]]
 [[ $(stat -c '%a' "$work/output/answer.iso") = 600 ]]
@@ -67,6 +70,14 @@ expect_failure() {
 }
 expect_failure 'existing outputs' "$builder" "$work/source.iso" "$work/output" winvm "$work/password" "$image_name"
 mkdir "$work/rejected"
+expect_failure 'wrong ISO digest' env WINVM_EXPECTED_ISO_SHA256="$(printf '%064d' 0)" \
+    "$builder" "$work/source.iso" "$work/rejected" winvm "$work/password" "$image_name"
+grep -q 'Windows ISO SHA-256 does not match' "$work/failure.err"
+[[ ! -e $work/rejected/setup.iso && ! -e $work/rejected/answer.iso ]]
+expect_failure 'wrong provisioning script digest' env WINVM_EXPECTED_PROVISION_SHA256="$(printf '%064d' 0)" \
+    "$builder" "$work/source.iso" "$work/rejected" winvm "$work/password" "$image_name" "$work/provision.ps1"
+grep -q 'provisioning script SHA-256 does not match' "$work/failure.err"
+[[ ! -e $work/rejected/setup.iso && ! -e $work/rejected/answer.iso ]]
 expect_failure 'unknown image' "$builder" "$work/source.iso" "$work/rejected" winvm "$work/password" 'wrong edition'
 [[ ! -e $work/rejected/setup.iso && ! -e $work/rejected/answer.iso && ! -e $work/rejected/.prepare-media.lock ]]
 printf 'line one\nline two\n' >"$work/multiline"
