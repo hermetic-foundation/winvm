@@ -32,12 +32,11 @@ serial port. [Guest-tools disc](../../nix/guest-tools.nix)
 
 ## Test job isolation and cleanup
 
-Run the lifecycle tests on Linux with Python 3 and access to `/dev/kvm`.
+Run the lifecycle tests on Linux with read and write access to `/dev/kvm`.
 The tests use simulated VM processes and need no Windows ISO.
 
 ```sh
-nix develop -c cargo build --locked
-python3 tests/job-lifecycle.py target/debug/winvm
+nix develop -c cargo test --locked --features job-lifecycle-tests --test job-lifecycle
 ```
 
 ## Test a Windows installation on KVM
