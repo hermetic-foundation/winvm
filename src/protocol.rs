@@ -1,0 +1,288 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const MAX_REPLY: u64 = 64 * 1024 * 1024;
+
+pub struct Connection {
+    stream: BufReader<UnixStream>,
+    id: u64,
+}
+
+impl Connection {
+    fn new(stream: UnixStream, timeout: Duration) -> Result<Self> {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            stream: BufReader::new(stream),
+            id: 0,
+        })
+    }
+
+    pub fn qmp(stream: UnixStream, timeout: Duration) -> Result<Self> {
+        let mut connection = Self::new(stream, timeout)?;
+        ensure!(
+            connection.message()?.get("QMP").is_some(),
+            "invalid QMP greeting"
+        );
+        connection.call("qmp_capabilities", json!({}))?;
+        Ok(connection)
+    }
+
+    pub fn guest_agent(stream: UnixStream, timeout: Duration) -> Result<Self> {
+        let mut connection = Self::new(stream, timeout)?;
+        let mut cookie = [0_u8; 8];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut cookie)?;
+        let cookie = u64::from_ne_bytes(cookie) & (i64::MAX as u64);
+        connection.stream.get_mut().write_all(&[0xff])?;
+        connection.send(json!({
+            "execute": "guest-sync-delimited",
+            "arguments": { "id": cookie },
+            "id": 0
+        }))?;
+        loop {
+            let mut prefix = Vec::new();
+            connection
+                .stream
+                .by_ref()
+                .take(MAX_REPLY)
+                .read_until(0xff, &mut prefix)?;
+            ensure!(
+                prefix.last() == Some(&0xff),
+                "guest agent did not send a delimiter"
+            );
+            let response = connection.message()?;
+            if response["return"].as_u64() == Some(cookie) {
+                return Ok(connection);
+            }
+        }
+    }
+
+    pub fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        self.id += 1;
+        self.send(json!({
+            "execute": command,
+            "arguments": arguments,
+            "id": self.id
+        }))?;
+        loop {
+            let message = self
+                .message()
+                .with_context(|| format!("read {command} response"))?;
+            if message["id"].as_u64() != Some(self.id) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                bail!(
+                    "{command}: {}",
+                    error["desc"].as_str().unwrap_or("unknown protocol error")
+                );
+            }
+            return message
+                .get("return")
+                .cloned()
+                .context("reply had no result");
+        }
+    }
+
+    pub fn qmp_quit(mut self) -> Result<()> {
+        self.send(json!({"execute": "quit"}))
+    }
+
+    fn send(&mut self, request: Value) -> Result<()> {
+        let stream = self.stream.get_mut();
+        serde_json::to_writer(&mut *stream, &request)?;
+        stream.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn message(&mut self) -> Result<Value> {
+        let mut line = Vec::new();
+        self.stream
+            .by_ref()
+            .take(MAX_REPLY)
+            .read_until(b'\n', &mut line)?;
+        ensure!(!line.is_empty(), "socket closed");
+        ensure!(
+            line.last() == Some(&b'\n'),
+            "incomplete or oversized response"
+        );
+        Ok(serde_json::from_slice(&line)?)
+    }
+
+    pub fn guest_exec(&mut self, argv: &[String], deadline: Instant) -> Result<GuestOutput> {
+        let (program, arguments) = argv.split_first().context("provide a guest executable")?;
+        ensure!(
+            Instant::now() < deadline,
+            "guest command deadline passed before launch"
+        );
+        let pid = self.call(
+            "guest-exec",
+            json!({ "path": program, "arg": arguments, "capture-output": true }),
+        )?["pid"]
+            .as_u64()
+            .context("guest-exec reply did not include a PID")?;
+        while Instant::now() < deadline {
+            let response = self.call("guest-exec-status", json!({ "pid": pid }))?;
+            let status: GuestExecStatus = serde_json::from_value(response)?;
+            if status.exited {
+                return status.into_output();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        bail!("timed out waiting for guest PID {pid}; it may still be running")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct GuestExecStatus {
+    exited: bool,
+    exitcode: Option<i32>,
+    signal: Option<i32>,
+    out_data: Option<String>,
+    err_data: Option<String>,
+    #[serde(default)]
+    out_truncated: bool,
+    #[serde(default)]
+    err_truncated: bool,
+}
+
+pub struct GuestOutput {
+    pub exit_code: Option<u32>,
+    pub exception: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+impl GuestExecStatus {
+    fn into_output(self) -> Result<GuestOutput> {
+        Ok(GuestOutput {
+            exit_code: self.exitcode.map(|code| code as u32),
+            exception: self.signal.map(|code| code as u32),
+            stdout: STANDARD.decode(self.out_data.as_deref().unwrap_or(""))?,
+            stderr: STANDARD.decode(self.err_data.as_deref().unwrap_or(""))?,
+            truncated: self.out_truncated || self.err_truncated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(peer: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn reply(peer: &mut BufReader<UnixStream>, value: Value) {
+        writeln!(peer.get_mut(), "{value}").unwrap();
+    }
+
+    #[test]
+    fn qmp_ignores_events_while_waiting_for_a_reply() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut peer = BufReader::new(server);
+            reply(&mut peer, json!({"QMP": {}}));
+            let handshake = request(&mut peer);
+            assert_eq!(handshake["execute"], "qmp_capabilities");
+            reply(&mut peer, json!({"return": {}, "id": handshake["id"]}));
+            let query = request(&mut peer);
+            assert_eq!(query["execute"], "query-status");
+            reply(&mut peer, json!({"event": "RESUME"}));
+            reply(
+                &mut peer,
+                json!({"return": {"running": true}, "id": query["id"]}),
+            );
+        });
+        let mut monitor = Connection::qmp(client, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            monitor.call("query-status", json!({})).unwrap()["running"],
+            true
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn guest_exec_preserves_arguments_output_and_exit_code() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut peer = BufReader::new(server);
+            let mut delimiter = [0];
+            peer.read_exact(&mut delimiter).unwrap();
+            assert_eq!(delimiter, [0xff]);
+            let sync = request(&mut peer);
+            peer.get_mut().write_all(b"stale output\xff").unwrap();
+            reply(
+                &mut peer,
+                json!({"return": sync["arguments"]["id"], "id": sync["id"]}),
+            );
+            let execute = request(&mut peer);
+            assert_eq!(execute["execute"], "guest-exec");
+            assert_eq!(execute["arguments"]["path"], "program.exe");
+            assert_eq!(execute["arguments"]["arg"], json!(["one argument", ""]));
+            reply(
+                &mut peer,
+                json!({"return": {"pid": 42}, "id": execute["id"]}),
+            );
+            let status = request(&mut peer);
+            assert_eq!(status["arguments"]["pid"], 42);
+            reply(
+                &mut peer,
+                json!({
+                    "return": {
+                        "exited": true,
+                        "exitcode": 23,
+                        "out-data": STANDARD.encode(b"stdout\n"),
+                        "err-data": STANDARD.encode(b"\0stderr\n"),
+                    },
+                    "id": status["id"]
+                }),
+            );
+        });
+        let mut guest = Connection::guest_agent(client, Duration::from_secs(1)).unwrap();
+        let output = guest
+            .guest_exec(
+                &["program.exe".into(), "one argument".into(), "".into()],
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(output.exit_code, Some(23));
+        assert_eq!(output.stdout, b"stdout\n");
+        assert_eq!(output.stderr, b"\0stderr\n");
+        assert!(!output.truncated);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn windows_exception_codes_preserve_the_unsigned_value() {
+        let value = json!({"exited": true, "signal": 0xc000_0005_u32 as i32});
+        let status: GuestExecStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(status.into_output().unwrap().exception, Some(0xc000_0005));
+    }
+
+    #[test]
+    fn expired_deadline_does_not_launch_a_guest_command() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut agent = Connection::new(client, Duration::from_secs(1)).unwrap();
+        assert!(
+            agent
+                .guest_exec(&["program.exe".into()], Instant::now())
+                .is_err()
+        );
+        drop(agent);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty());
+    }
+}
