@@ -1,12 +1,15 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, StdinLock, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -15,6 +18,8 @@ use serde::Deserialize;
 
 const LTSC_IMAGE: &str = "Windows 11 Enterprise LTSC";
 const EVALUATION_IMAGE: &str = "Windows 11 Enterprise LTSC 2024 Evaluation";
+const PASSWORD_FILE_LIMIT: usize = 1024;
+static PASSWORD_TERMINAL: AtomicPtr<libc::termios> = AtomicPtr::new(ptr::null_mut());
 
 pub struct InstallMedia<'a> {
     local_iso: Option<PathBuf>,
@@ -381,11 +386,134 @@ fn evaluation_iso() -> Result<PathBuf> {
     Ok(iso)
 }
 
+pub enum PasswordFileSource {
+    Generated,
+    Stdin,
+}
+
+pub fn create_password_file(path: &Path, source: PasswordFileSource) -> Result<()> {
+    ensure!(path.file_name().is_some(), "supply a password file path");
+    match fs::symlink_metadata(path) {
+        Ok(_) => return reuse_password_file(path, source),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect password file destination"),
+    }
+
+    let password = match source {
+        PasswordFileSource::Generated => generate_password()?,
+        PasswordFileSource::Stdin => read_stdin_password()?,
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("create password file directory {}", parent.display()))?;
+    let staging = Staging::new(parent.join(format!(".winvm-password-{}", new_uuid()?.trim())))
+        .context("create private password file staging directory")?;
+    let staged_path = staging.path.join("password");
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged_path)
+        .context("create temporary password file")?;
+    file.write_all(&password).context("write password file")?;
+    file.sync_all().context("sync password file")?;
+
+    match fs::hard_link(staged_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => reuse_password_file(path, source),
+        Err(error) => {
+            Err(error).with_context(|| format!("create password file {}", path.display()))
+        }
+    }
+}
+
+fn reuse_password_file(path: &Path, source: PasswordFileSource) -> Result<()> {
+    match source {
+        PasswordFileSource::Generated => {
+            read_password(path)
+                .with_context(|| format!("reuse password file {}", path.display()))?;
+            Ok(())
+        }
+        PasswordFileSource::Stdin => bail!("password file {} already exists", path.display()),
+    }
+}
+
+fn read_stdin_password() -> Result<Vec<u8>> {
+    let stdin = io::stdin().lock();
+    if stdin.is_terminal() {
+        return read_terminal_password(stdin);
+    }
+    read_password_bytes(stdin)
+}
+
+fn read_terminal_password(mut stdin: StdinLock<'_>) -> Result<Vec<u8>> {
+    let mut settings = MaybeUninit::<libc::termios>::uninit();
+    let fd = stdin.as_raw_fd();
+    if unsafe { libc::tcgetattr(fd, settings.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("read terminal settings");
+    }
+    let original = unsafe { settings.assume_init() };
+    let mut hidden = original;
+    hidden.c_lflag = (hidden.c_lflag | libc::ICANON) & !(libc::ECHO | libc::ECHONL | libc::ISIG);
+    let interrupt = original.c_cc[libc::VINTR];
+    // End the read on the interrupt key so winvm can restore echo before exiting.
+    hidden.c_cc[libc::VEOL] = interrupt;
+    handle_terminal_signals()?;
+    // The handler reads this stack value only while this single-threaded command owns the terminal.
+    PASSWORD_TERMINAL.store(ptr::from_ref(&original).cast_mut(), Ordering::SeqCst);
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
+        PASSWORD_TERMINAL.store(ptr::null_mut(), Ordering::SeqCst);
+        return Err(io::Error::last_os_error()).context("disable terminal echo");
+    }
+
+    let mut bytes = [0_u8; PASSWORD_FILE_LIMIT + 1];
+    let mut stderr = io::stderr().lock();
+    let read = stderr
+        .write_all(b"Windows password: ")
+        .and_then(|()| stderr.flush())
+        .and_then(|()| stdin.read(&mut bytes));
+    let restored = unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &original) };
+    PASSWORD_TERMINAL.store(ptr::null_mut(), Ordering::SeqCst);
+    if restored != 0 {
+        return Err(io::Error::last_os_error()).context("restore terminal settings");
+    }
+    writeln!(stderr)?;
+    let bytes = &bytes[..read.context("read Windows password from the terminal")?];
+    ensure!(bytes.last() != Some(&interrupt), "password entry cancelled");
+    read_password_bytes(bytes)
+}
+
+fn handle_terminal_signals() -> Result<()> {
+    let handler = restore_terminal_on_signal as *const () as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error()).context("handle terminal interruption");
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn restore_terminal_on_signal(signal: libc::c_int) {
+    let original = PASSWORD_TERMINAL.load(Ordering::SeqCst);
+    unsafe {
+        if !original.is_null() {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, original);
+        }
+        libc::_exit(128 + signal);
+    }
+}
+
 fn generate_password() -> Result<Vec<u8>> {
     let mut random = [0_u8; 24];
     File::open("/dev/urandom")?
         .read_exact(&mut random)
-        .context("generate the temporary Windows password")?;
+        .context("generate the Windows password")?;
     Ok(format!("Aa1!{}", STANDARD_NO_PAD.encode(random)).into_bytes())
 }
 
@@ -406,14 +534,25 @@ fn read_password(path: &Path) -> Result<Vec<u8>> {
 
 fn read_password_bytes(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(1025).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1024, "password file exceeds 1024 bytes");
+    reader
+        .take((PASSWORD_FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= PASSWORD_FILE_LIMIT,
+        "password file exceeds {PASSWORD_FILE_LIMIT} bytes"
+    );
     let password = std::str::from_utf8(&bytes).context("password file must be UTF-8")?;
-    let password = password.strip_suffix('\n').unwrap_or(password);
-    let password = password.strip_suffix('\r').unwrap_or(password);
+    let password = password
+        .strip_suffix("\r\n")
+        .or_else(|| password.strip_suffix('\n'))
+        .unwrap_or(password);
     ensure!(
         !password.is_empty() && !password.chars().any(char::is_control),
         "password file must contain a single non-empty line without control characters"
+    );
+    ensure!(
+        !password.contains(['\u{fffe}', '\u{ffff}']),
+        "password contains a character forbidden in the Windows setup XML"
     );
     Ok(bytes)
 }
