@@ -63,3 +63,4 @@ the package in your project's [flake lock](flake.md) before installing.
 - [Manage a VM and its installation media](operate.md)
 - [Run a Windows command in CI](ci.md)
 - [Configure a downstream flake](flake.md)
+- [Troubleshoot a VM](troubleshooting.md)
