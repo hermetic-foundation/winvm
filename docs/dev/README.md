@@ -1,0 +1,81 @@
+# Develop and test winvm
+
+Run these commands from the repository root on x86-64 Linux with Nix flakes enabled.
+
+## Check a change without booting Windows
+
+Enter the development shell and run the Rust checks for your checkout.
+
+```sh
+nix develop
+cargo fmt --check
+cargo test --locked
+```
+
+Run the flake checks to exercise the packaged CLI and installer.
+
+```sh
+nix flake check -L
+```
+
+The CLI check reads `status --json` for a fresh, stopped instance. The installer
+check builds a synthetic ISO and verifies the EFI patch, unattended answers,
+password handling, and PowerShell provisioning. Both checks run without a
+Windows ISO or access to `/dev/kvm`. [Flake checks](../../flake.nix) · [Media test](../../tests/media-smoke.sh)
+
+The flake also builds the guest-tools disc from pinned Fedora packages. It
+carries the signed VirtIO serial driver and the Windows QEMU Guest Agent.
+Windows Setup installs both so the host can send commands over the virtual
+serial port. [Guest-tools disc](../../nix/guest-tools.nix)
+
+## Test a Windows installation on KVM
+
+Use a host with read and write access to `/dev/kvm`, with `jq` on `PATH` and
+enough temporary disk space for the install media and Windows system disk.
+Build the default package. Its `winvm` executable supplies the VM profile,
+firmware paths, and installer tools the Rust binary needs at runtime.
+
+```sh
+nix build .#winvm
+bash tests/windows-e2e.sh ./result/bin/winvm
+```
+
+The test generates its own password and fetches the managed evaluation ISO on
+first use. To test a local x64 LTSC 2024 evaluation ISO, pass its path and
+the expected edition `EnterpriseSEval`.
+
+```sh
+bash tests/windows-e2e.sh ./result/bin/winvm /path/to/evaluation.iso EnterpriseSEval
+```
+
+For commercial media, use `EnterpriseS`.
+
+```sh
+bash tests/windows-e2e.sh ./result/bin/winvm /path/to/commercial.iso EnterpriseS
+```
+
+The test checks the Windows edition and build, local account, Secure Boot, and
+TPM 2.0. It restarts the same VM with the install discs detached, then checks
+guest stdout, stderr, and exit code `23`. A passing run exits `0` and removes
+its temporary VM. On failure, the script prints the private work directory.
+Use its `install.log` and `state/vm.log` to investigate. A failed installation
+can leave the password on its answer disc. [End-to-end test](../../tests/windows-e2e.sh)
+
+The failure handler gives Windows 15 seconds to shut down. If you plan to
+remove the saved files, check the VM first. Set `work_dir` to the directory
+printed by the test and use the package that ran it.
+
+```sh
+./result/bin/winvm --state-dir "$work_dir/state" status --json
+./result/bin/winvm --state-dir "$work_dir/state" stop --timeout 4m
+```
+
+## Find the code for a change
+
+| Change | Start here |
+| --- | --- |
+| CLI commands, flags, and defaults | [CLI entry point](../../src/main.rs) |
+| Per-instance disk, media, and profile | [Instance management](../../src/instance.rs) |
+| QEMU startup, readiness, shutdown, and guest commands | [VM lifecycle](../../src/vm.rs) and [QEMU protocol clients](../../src/protocol.rs) |
+| Unattended setup and guest provisioning | [Media builder](../../installer/prepare-media), [answer template](../../installer/Autounattend.xml.in), and [Windows bootstrap](../../installer/bootstrap.ps1) |
+| Downstream flake options, runtime dependencies, and VirtIO media | [Package builder](../../nix/mk-vm.nix) and [guest-tools ISO](../../nix/guest-tools.nix) |
