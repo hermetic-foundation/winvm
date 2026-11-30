@@ -401,8 +401,12 @@ fn read_password(path: &Path) -> Result<Vec<u8>> {
         metadata.is_file() && metadata.mode() & 0o077 == 0,
         "the password file must be a regular file with no group or other access (chmod 600)"
     );
+    read_password_bytes(file)
+}
+
+fn read_password_bytes(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(1025).read_to_end(&mut bytes)?;
+    reader.take(1025).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024, "password file exceeds 1024 bytes");
     let password = std::str::from_utf8(&bytes).context("password file must be UTF-8")?;
     let password = password.strip_suffix('\n').unwrap_or(password);
