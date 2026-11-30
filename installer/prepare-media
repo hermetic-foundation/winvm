@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+export LC_ALL=C.UTF-8
+
+fail() { printf 'prepare-media: %s\n' "$*" >&2; exit 1; }
+
+if (( $# < 5 || $# > 7 )); then
+    fail 'usage: prepare-media /absolute/windows.iso private-output-dir local-account private-password-file expected-image-name [provision.ps1] [alternate-image-name]'
+fi
+
+iso=$1
+output=$2
+account=$3
+password_file=$4
+image_name=$5
+provision=${6-}
+alternate_image=${7-}
+assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+for tool in perl xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln; do
+    command -v "$tool" >/dev/null || fail "required tool not found: $tool"
+done
+if command -v 7zz >/dev/null; then
+    sevenzip=7zz
+elif command -v 7z >/dev/null; then
+    sevenzip=7z
+else
+    fail 'required tool not found: 7zz (or 7z with UDF support)'
+fi
+
+[[ $iso = /* && -f $iso && -r $iso ]] || fail 'ISO must be an absolute path to a readable regular file'
+[[ -d $output && ! -L $output ]] || fail 'output must be an existing private directory'
+[[ -f $password_file && ! -L $password_file && -r $password_file ]] || fail 'password must be a readable private regular file'
+[[ -z $provision || ( -f $provision && -r $provision ) ]] || fail 'provision script must be a readable regular file'
+
+private_path() {
+    local path=$1 mode owner
+    mode=$(stat -c '%a' -- "$path")
+    owner=$(stat -c '%u' -- "$path")
+    [[ $owner = "$EUID" ]] && (( (8#$mode & 077) == 0 ))
+}
+private_path "$output" || fail 'output directory must be owned by the current user with no group or other permissions'
+private_path "$password_file" || fail 'password file must be owned by the current user with no group or other permissions'
+output=$(realpath -e -- "$output")
+iso=$(realpath -e -- "$iso")
+password_file=$(realpath -e -- "$password_file")
+if [[ -n $provision ]]; then provision=$(realpath -e -- "$provision"); fi
+for target in setup.iso answer.iso; do
+    [[ ! -e $output/$target && ! -L $output/$target ]] || fail "output already exists: $target"
+done
+
+lock=$output/.prepare-media.lock
+mkdir -m 700 -- "$lock" 2>/dev/null || fail 'output is already being prepared (or contains a stale .prepare-media.lock)'
+published_setup=false
+published_answer=false
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if (( status != 0 )); then
+        if $published_setup; then rm -f -- "$output/setup.iso"; fi
+        if $published_answer; then rm -f -- "$output/answer.iso"; fi
+        printf 'prepare-media: failed; generated media were not published\n' >&2
+    fi
+    rm -rf -- "$lock"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+stage=$(mktemp -d "$lock/stage.XXXXXXXX")
+mkdir -m 700 -- "$stage/answer"
+
+printf 'prepare-media: copying setup media\n' >&2
+cp --reflink=auto --sparse=always -- "$iso" "$stage/setup.iso"
+chmod 600 -- "$stage/setup.iso"
+"$sevenzip" l -slt -ba -- "$stage/setup.iso" >"$stage/listing" 2>"$stage/extract.log" || fail 'cannot inspect source ISO (ISO9660/UDF support required)'
+mapfile -d '' -t media_paths < <(perl "$assets/media-paths.pl" "$stage/listing")
+(( ${#media_paths[@]} == 3 )) || fail 'source must contain unique efisys.bin, efisys_noprompt.bin, and sources/install.wim (or install.esd)'
+extract() {
+    "$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/setup.iso" "$1" >"$2" 2>"$stage/extract.log" || fail 'failed to extract required source-media asset'
+    [[ -s $2 ]] || fail 'source-media asset is empty'
+}
+extract "${media_paths[0]}" "$stage/efisys.bin"
+extract "${media_paths[1]}" "$stage/efisys_noprompt.bin"
+extract "${media_paths[2]}" "$stage/install.wim"
+wimlib-imagex info "$stage/install.wim" --extract-xml="$stage/wim.xml" >"$stage/wim.log" 2>&1 || fail 'cannot read installation WIM/ESD metadata'
+image_name=$(perl "$assets/check-image.pl" "$stage/wim.xml" "$image_name" "$alternate_image")
+rm -f -- "$stage/install.wim" "$stage/wim.xml"
+perl "$assets/patch-efi.pl" "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
+
+printf 'prepare-media: creating private answer media\n' >&2
+# The password is read only inside Perl, never by the shell or a command argument.
+perl "$assets/render-answer.pl" "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
+cp -- "$assets/bootstrap.ps1" "$stage/answer/bootstrap.ps1"
+perl -pe 's/\r?\n/\r\n/g' "$assets/SetupComplete.cmd" >"$stage/answer/SetupComplete.cmd"
+if [[ -n $provision ]]; then
+    cp -- "$provision" "$stage/answer/provision.ps1"
+    cp -- "$assets/run-provision.ps1" "$stage/answer/run-provision.ps1"
+fi
+xorriso -as mkisofs -quiet -iso-level 3 -J -joliet-long -r -V WINVM \
+    -o "$stage/answer.iso" "$stage/answer" >"$stage/answer.log" 2>&1 || fail 'could not create answer ISO'
+chmod 600 -- "$stage/answer.iso"
+"$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/answer.iso" Autounattend.xml >"$stage/answer-check.xml" 2>"$stage/extract.log" || fail 'could not verify answer ISO'
+perl -e 'local $/; open my $a, "<:raw", $ARGV[0] or die "answer read failed\n"; open my $b, "<:raw", $ARGV[1] or die "answer read failed\n"; die "answer ISO round-trip failed\n" unless <$a> eq <$b>;' \
+    "$stage/answer/Autounattend.xml" "$stage/answer-check.xml"
+
+ln -T -- "$stage/setup.iso" "$output/setup.iso"
+published_setup=true
+ln -T -- "$stage/answer.iso" "$output/answer.iso"
+published_answer=true
+printf 'prepare-media: setup.iso and answer.iso are ready\n' >&2
