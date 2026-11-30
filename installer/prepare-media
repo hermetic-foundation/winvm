@@ -100,8 +100,7 @@ rm -f -- "$stage/install.wim" "$stage/wim.xml"
 perl "$assets/patch-efi.pl" "$stage/setup.iso" "$stage/efisys.bin" "$stage/efisys_noprompt.bin"
 
 printf 'prepare-media: creating private answer media\n' >&2
-# The password is read only inside Perl, never by the shell or a command argument.
-perl "$assets/render-answer.pl" "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
+"$assets/winvm-media" render-answer "$assets/Autounattend.xml.in" "$account" "$password_file" "$image_name" >"$stage/answer/Autounattend.xml"
 cp -- "$assets/bootstrap.ps1" "$stage/answer/bootstrap.ps1"
 launcher=$(<"$assets/SetupComplete.cmd")
 printf '%s\r\n' "${launcher%$'\r'}" >"$stage/answer/SetupComplete.cmd"
