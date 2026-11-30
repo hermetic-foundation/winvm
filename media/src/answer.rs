@@ -66,6 +66,8 @@ fn validate_account(account: &str) -> Result<()> {
         "SYSTEM",
         "NONE",
     ];
+    // Unicode case folding maps long s to ASCII s.
+    let folded = account.replace('ſ', "s");
     ensure!(
         !account.is_empty()
             && account.encode_utf16().count() <= 20
@@ -74,7 +76,7 @@ fn validate_account(account: &str) -> Result<()> {
             && !account.ends_with([' ', '.'])
             && !reserved
                 .iter()
-                .any(|name| account.eq_ignore_ascii_case(name)),
+                .any(|name| folded.eq_ignore_ascii_case(name)),
         "invalid local account name (1-20 characters, Windows account-name rules)"
     );
     Ok(())
