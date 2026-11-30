@@ -3,12 +3,27 @@
 Use the packaged `winvm` command from the [first-run guide](README.md).
 The default VM has two virtual CPUs, 4 GiB of RAM, and an 80 GiB virtual disk.
 
+## Create a password file
+
+Use `winvm create-password-file --stdin` to supply the initial password for a
+fresh VM. Type the password at the hidden prompt and press Enter.
+
+```sh
+export WINVM_PASSWORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/winvm/password"
+winvm create-password-file --stdin "$WINVM_PASSWORD_FILE"
+```
+
+You can also pipe or redirect one nonempty UTF-8 line. The command preserves
+spaces and accepts up to 1024 bytes, including an optional line ending. It
+creates the file with mode `0600` and missing parent directories with mode
+`0700`. It fails if the password file path already exists.
+Omit `--stdin` to generate a password or reuse a valid file at that path.
+
 ## Install from your own ISO
 
 For a fresh VM, set `WINVM_PASSWORD_FILE` to the private file containing the
-initial password. To choose your own, save one nonempty UTF-8 line in a
-regular file with mode `0600`. Supply a local x64 Windows 11 Enterprise
-LTSC 2024 commercial or evaluation ISO at install time.
+initial password. Supply a local x64 Windows 11 Enterprise LTSC 2024
+commercial or evaluation ISO at install time.
 
 ```sh
 winvm up --wait --iso /absolute/path/to/windows-ltsc.iso

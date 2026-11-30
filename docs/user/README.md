@@ -10,23 +10,17 @@ nix shell 'git+ssh://git@github.com/hermetic-foundation/winvm?ref=main#winvm'
 From an existing checkout, use `nix shell .#winvm` instead. Run the remaining
 commands inside that shell.
 
-1. Create the initial password for the Windows account named `winvm`. This
-   snippet stores it in a private file and preserves it on later runs.
-   If you already have a password file, export `WINVM_PASSWORD_FILE` with
-   its path and skip the snippet.
+1. Create a private password file for the Windows account named `winvm`.
+   The command reuses a valid password file on later runs.
 
    ```sh
    export WINVM_PASSWORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/winvm/password"
-   (
-     umask 077
-     mkdir -p -- "${WINVM_PASSWORD_FILE%/*}" || exit 1
-     if [ ! -e "$WINVM_PASSWORD_FILE" ]; then
-       set -C
-       IFS= read -r suffix < /proc/sys/kernel/random/uuid || exit 1
-       printf 'Aa1!%s\n' "$suffix" > "$WINVM_PASSWORD_FILE"
-     fi
-   )
+   winvm create-password-file "$WINVM_PASSWORD_FILE"
    ```
+
+   If you already have a private password file, export `WINVM_PASSWORD_FILE`
+   with its path. To choose the password yourself,
+   [read it from stdin](operate.md#create-a-password-file).
 
 2. Start Windows. On the first install, the host downloads Microsoft's
    4.8 GiB en-US evaluation ISO and verifies its SHA-256 digest. The prompt

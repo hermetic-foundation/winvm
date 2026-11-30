@@ -18,10 +18,11 @@ Run the flake checks to exercise the packaged CLI and installer.
 nix flake check -L
 ```
 
-The CLI check reads `status --json` for a fresh, stopped instance. The installer
-check builds a synthetic ISO and verifies the EFI patch, unattended answers,
-password handling, and PowerShell provisioning. Both checks run without a
-Windows ISO or access to `/dev/kvm`. [Flake checks](../../flake.nix) · [Media test](../../tests/media-smoke.sh)
+The CLI check reads `status --json` for a fresh, stopped instance and exercises
+password-file creation. The installer check builds a synthetic ISO and verifies
+the EFI patch, unattended answers, password handling, and PowerShell
+provisioning. Both checks run without a Windows ISO or access to `/dev/kvm`.
+[Flake checks](../../flake.nix) · [Media test](../../tests/media-smoke.sh)
 
 The flake also builds the guest-tools disc from pinned Fedora packages. It
 carries the signed VirtIO serial driver and the Windows QEMU Guest Agent.
