@@ -20,9 +20,9 @@ nix flake check -L
 ```
 
 The CLI check reads `status --json` for a fresh, stopped instance and exercises
-password-file creation. The Rust tests also check password entry on a
-pseudoterminal. The installer check builds a synthetic ISO and verifies
-the EFI patch, unattended answers, password handling, and PowerShell
+password-file creation, including entry on a pseudoterminal. The installer
+check builds a synthetic ISO and verifies the EFI patch, unattended answers,
+password handling, and PowerShell
 provisioning. Both checks run without a Windows ISO or access to `/dev/kvm`.
 [Flake checks](../../flake.nix) · [Media test](../../tests/media-smoke.sh)
 

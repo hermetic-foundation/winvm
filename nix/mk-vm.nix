@@ -104,7 +104,14 @@ pkgs.runCommand name
   {
     nativeBuildInputs = [ pkgs.makeWrapper ];
     meta.mainProgram = "winvm";
-    passthru = { inherit profile installer guestToolsIso; };
+    passthru = {
+      inherit
+        profile
+        installer
+        guestToolsIso
+        cli
+        ;
+    };
   }
   ''
     mkdir -p "$out/bin"
