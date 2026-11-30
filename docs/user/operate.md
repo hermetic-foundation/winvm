@@ -39,8 +39,10 @@ and its arguments after `--`. In the example, single quotes keep the Linux
 shell from expanding the PowerShell variable. Guest stdout and stderr arrive
 separately after the command finishes. A host operation error prints a
 `winvm:` diagnostic on stderr and returns status `125`. A guest program can
-also exit with `125`. The [CI guide](ci.md) explains how to handle guest
-failures and Windows exit codes above 255.
+also exit with `125`. For Windows exit codes above 255, `exec` prints the
+full code on stderr and returns the low byte, with zero mapped to 1.
+The [CI guide](ci.md) shows how to use `run` for distinct job outcomes and the
+full Windows exit code.
 
 ## Stop and resume
 

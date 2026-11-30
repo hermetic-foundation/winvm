@@ -63,8 +63,8 @@ printf 'Installing the base with a disposable run job\n'
 (
     umask 022
     export TMPDIR="$work_dir/run-tmp"
-    exec "$winvm" run --base-cache "$cache" "${media_args[@]}" --timeout 60m -- \
-        powershell.exe -NoProfile -NonInteractive -Command "[Console]::Out.Write('prepared Windows')"
+    exec "$winvm" run --json --base-cache "$cache" "${media_args[@]}" --timeout 60m -- \
+        powershell.exe -NoProfile -NonInteractive -Command "[Console]::Out.Write('prepared Windows'); exit 256"
 ) >"$work_dir/run-stdout" 2>"$work_dir/run-stderr" &
 install_pid=$!
 start_deadline=$((SECONDS + 120))
@@ -79,9 +79,12 @@ done
 printf 'Starting job B while the run job prepares the base\n'
 XDG_CACHE_HOME="$work_dir/unused-iso-cache" \
     job b up --base-cache "$cache" "${media_args[@]}" --wait --timeout 60m >"$work_dir/b-up.log" 2>&1
-wait "$install_pid"
+guest_exit=0
+wait "$install_pid" || guest_exit=$?
 install_pid=
-printf '%s' 'prepared Windows' | cmp - "$work_dir/run-stdout"
+(( guest_exit == 1 ))
+jq -es 'length == 1 and (.[0] | .outcome == "testFailure" and .exitCode == 256
+    and (.stdoutBase64 | @base64d) == "prepared Windows")' "$work_dir/run-stdout" >/dev/null
 [[ -z $(find "$work_dir/run-tmp" -mindepth 1 -maxdepth 1 -print -quit) ]]
 [[ ! -e $work_dir/unused-iso-cache ]]
 

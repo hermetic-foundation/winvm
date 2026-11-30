@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::base;
 use crate::instance::{InstallPassword, Instance};
-use crate::protocol::Connection;
+use crate::protocol::{Connection, GuestOutput};
 
 const RETRY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,7 +85,7 @@ pub fn run_job(
     iso: Option<&Path>,
     base_cache: Option<&Path>,
     argv: &[String],
-) -> Result<i32> {
+) -> Result<GuestOutput> {
     require_kvm()?;
     if let Some(cache) = base_cache {
         base::prepare_job(instance, cache, iso, Some(InstallPassword::Generated), None)?;
@@ -137,7 +137,11 @@ pub fn status(instance: &Instance) -> Result<Status> {
     Ok(status)
 }
 
-pub fn exec(instance: &Instance, argv: &[String], timeout: Option<Duration>) -> Result<i32> {
+pub fn exec(
+    instance: &Instance,
+    argv: &[String],
+    timeout: Option<Duration>,
+) -> Result<GuestOutput> {
     ensure!(
         instance.installed()?,
         "the guest has not finished installation. Run winvm up --wait"
@@ -159,26 +163,7 @@ pub fn exec(instance: &Instance, argv: &[String], timeout: Option<Duration>) -> 
         agent(instance, io_timeout).context("the Windows guest agent is unavailable")?;
     let active = instance.lockfile("agent-active.lock")?;
     active.lock()?;
-    let output = connection.guest_exec(argv, deadline)?;
-    drop(active);
-    io::stdout().write_all(&output.stdout)?;
-    io::stderr().write_all(&output.stderr)?;
-    ensure!(
-        !output.truncated,
-        "the guest agent truncated command output"
-    );
-    ensure!(
-        output.exception.is_none(),
-        "guest command ended with Windows exception {:#010x}",
-        output.exception.unwrap_or_default()
-    );
-    let code = output
-        .exit_code
-        .context("guest command did not return an exit code")?;
-    if code > 255 {
-        eprintln!("winvm: guest exit code {code} exceeds the Unix range; returning its low byte");
-    }
-    Ok((code & 255) as i32)
+    connection.guest_exec(argv, deadline)
 }
 
 pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
@@ -550,7 +535,7 @@ exit 0"#,
         script,
     ];
     let output = guest.guest_exec(&argv, Some(Instant::now() + Duration::from_secs(10)))?;
-    Ok(match output.exit_code {
+    Ok(match output.exit_code() {
         Some(0) => Provisioning::Complete,
         Some(13) => Provisioning::Failed("the guest is not Enterprise LTSC 2024".into()),
         Some(14) => Provisioning::Failed(format!(

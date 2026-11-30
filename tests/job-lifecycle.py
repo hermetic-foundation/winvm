@@ -52,6 +52,8 @@ def prepare_media(scenario):
     )
     if scenario == "setup-failed":
         sys.exit(12)
+    if scenario == "large-exit":
+        print("installer diagnostics", flush=True)
     if scenario == "prepare-timeout":
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         record("descendant", pid=child.pid, started=proc_start_time(child.pid))
@@ -125,7 +127,7 @@ def qemu(scenario):
                 elif pending_command:
                     value = {
                         "exited": True,
-                        "exitcode": 23,
+                        "exitcode": {"large-exit": 256, "ordinary-failure": 23}.get(scenario, 0),
                         "out-data": base64.b64encode(b"guest output\n").decode(),
                         "err-data": base64.b64encode(b"guest diagnostics\n").decode(),
                     }
@@ -205,7 +207,9 @@ class JobLifecycle(unittest.TestCase):
         self.children = {}
         self.addCleanup(self.cleanup_children)
 
-    def start_job(self, scenario, timeout, gate=None, preexec_fn=None, cache=None):
+    def start_job(
+        self, scenario, timeout, gate=None, preexec_fn=None, *, cache=None, json_result=False
+    ):
         events = self.root / f"{len(self.children)}.jsonl"
         events.touch()
         env = {
@@ -224,6 +228,7 @@ class JobLifecycle(unittest.TestCase):
             [
                 BINARY, "run", "--iso", str(self.iso), "--timeout", timeout,
                 *(["--base-cache", str(cache)] if cache is not None else []),
+                *(["--json"] if json_result else []),
                 "--", "job.exe", "one argument", "",
             ],
             env=env,
@@ -275,15 +280,21 @@ class JobLifecycle(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.persistent.iterdir()), ["sentinel"])
         self.assertEqual(self.live_helpers(process), [])
 
-    def assert_timeout(self, process):
+    def assert_timeout(self, process, json_result=False):
         stdout, stderr = process.communicate(timeout=8)
-        self.assertEqual(process.returncode, 125, (stdout, stderr))
-        self.assertIn(b"job deadline exceeded", stderr)
+        self.assertEqual(process.returncode, 124, (stdout, stderr))
+        if json_result:
+            result = json.loads(stdout)
+            self.assertEqual(result["outcome"], "timeout")
+            self.assertIsNone(result["exitCode"])
+            self.assertEqual(result["error"], "job deadline exceeded")
+        else:
+            self.assertIn(b"job deadline exceeded", stderr)
         self.assert_reclaimed(process)
 
     def test_parallel_jobs_generate_distinct_private_credentials_and_return_guest_results(self):
         gate = self.root / "gate"
-        jobs = [self.start_job("success", "15s", gate) for _ in range(2)]
+        jobs = [self.start_job("ordinary-failure", "15s", gate) for _ in range(2)]
         preparations = [self.wait_event(job, "prepare") for job in jobs]
         self.assertEqual(len({event["state"] for event in preparations}), 2)
         self.assertEqual(len({event["password_digest"] for event in preparations}), 2)
@@ -295,12 +306,31 @@ class JobLifecycle(unittest.TestCase):
         gate.touch()
         for job in jobs:
             stdout, stderr = job.communicate(timeout=10)
-            self.assertEqual(job.returncode, 23, (stdout, stderr))
+            self.assertEqual(job.returncode, 1, (stdout, stderr))
             self.assertEqual(stdout, b"guest output\n")
             self.assertIn(b"guest diagnostics\n", stderr)
             self.assertEqual(self.wait_event(job, "guest")["args"], ["one argument", ""])
         for job in jobs:
             self.assert_reclaimed(job)
+
+    def test_json_preserves_the_exit_code_and_both_log_streams(self):
+        for scenario, code, status, outcome in [
+            ("success", 0, 0, "success"),
+            ("large-exit", 256, 1, "testFailure"),
+        ]:
+            with self.subTest(scenario=scenario):
+                job = self.start_job(scenario, "10s", json_result=True)
+                stdout, stderr = job.communicate(timeout=10)
+                self.assertEqual(job.returncode, status, (stdout, stderr))
+                result = json.loads(stdout)
+                self.assertEqual(result["schemaVersion"], 1)
+                self.assertEqual(result["outcome"], outcome)
+                self.assertEqual(result["exitCode"], code)
+                self.assertEqual(base64.b64decode(result["stdoutBase64"]), b"guest output\n")
+                self.assertEqual(base64.b64decode(result["stderrBase64"]), b"guest diagnostics\n")
+                if scenario == "large-exit":
+                    self.assertIn(b"installer diagnostics", stderr)
+                self.assert_reclaimed(job)
 
     def test_setup_timeout_reclaims_the_media_builder_and_its_descendant(self):
         job = self.start_job("prepare-timeout", "2s")
@@ -308,10 +338,13 @@ class JobLifecycle(unittest.TestCase):
         self.assert_timeout(job)
 
     def test_setup_failure_removes_the_job_state(self):
-        job = self.start_job("setup-failed", "5s")
+        job = self.start_job("setup-failed", "5s", json_result=True)
         stdout, stderr = job.communicate(timeout=5)
         self.assertEqual(job.returncode, 125, (stdout, stderr))
-        self.assertIn(b"Windows media preparation failed", stderr)
+        result = json.loads(stdout)
+        self.assertEqual(result["outcome"], "hostError")
+        self.assertIsNone(result["exitCode"])
+        self.assertIn("Windows media preparation failed", result["error"])
         self.assert_reclaimed(job)
 
     def test_cache_waiter_timeout_leaves_the_builder_running(self):
@@ -321,10 +354,12 @@ class JobLifecycle(unittest.TestCase):
         entry, = cache.iterdir()
         abandoned, = entry.glob("build-*")
 
-        waiter = self.start_job("success", "1s", cache=cache)
+        waiter = self.start_job("success", "1s", cache=cache, json_result=True)
         stdout, stderr = waiter.communicate(timeout=5)
-        self.assertEqual(waiter.returncode, 125, (stdout, stderr))
-        self.assertIn(b"job deadline exceeded", stderr)
+        self.assertEqual(waiter.returncode, 124, (stdout, stderr))
+        result = json.loads(stdout)
+        self.assertEqual(result["outcome"], "timeout")
+        self.assertIn("job deadline exceeded", result["error"])
         self.assertEqual(self.events(waiter), [])
         self.assertIsNone(builder.poll())
         self.assertTrue(abandoned.is_dir())
@@ -351,17 +386,18 @@ class JobLifecycle(unittest.TestCase):
 
     def test_execution_timeout_uses_the_remaining_setup_budget(self):
         start = time.monotonic()
-        job = self.start_job("combined-timeout", "6s")
+        job = self.start_job("combined-timeout", "6s", json_result=True)
         self.wait_event(job, "guest")
-        self.assert_timeout(job)
+        self.assert_timeout(job, json_result=True)
         self.assertLess(time.monotonic() - start, 7.5)
 
     def test_sigterm_reclaims_a_running_guest(self):
-        job = self.start_job("cancel", "15s")
+        job = self.start_job("cancel", "15s", json_result=True)
         self.wait_event(job, "guest")
         job.send_signal(signal.SIGTERM)
         stdout, stderr = job.communicate(timeout=5)
         self.assertEqual(job.returncode, 143, (stdout, stderr))
+        self.assertEqual(json.loads(stdout)["outcome"], "cancelled")
         self.assert_reclaimed(job)
 
     def test_sigterm_reclaims_setup_with_blocked_signal_and_closed_stderr(self):
