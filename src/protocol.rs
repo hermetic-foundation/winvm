@@ -95,6 +95,28 @@ impl Connection {
         self.send(json!({"execute": "quit"}))
     }
 
+    pub fn request_guest_shutdown(&mut self) -> Result<()> {
+        self.send(json!({"execute": "guest-shutdown", "arguments": {"mode": "powerdown"}}))
+            .context("request Windows shutdown")
+    }
+
+    pub fn wait_for_guest_shutdown(&mut self, deadline: Instant) -> Result<()> {
+        loop {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            ensure!(!timeout.is_zero(), "timed out waiting for Windows shutdown");
+            self.stream.get_mut().set_read_timeout(Some(timeout))?;
+            let message = self.message().context("wait for Windows shutdown")?;
+            if message["event"] == "SHUTDOWN" {
+                let data = &message["data"];
+                ensure!(
+                    data["guest"] == true && data["reason"] == "guest-shutdown",
+                    "QEMU stopped without a clean guest shutdown ({data})"
+                );
+                return Ok(());
+            }
+        }
+    }
+
     fn send(&mut self, request: Value) -> Result<()> {
         let stream = self.stream.get_mut();
         serde_json::to_writer(&mut *stream, &request)?;
@@ -240,6 +262,31 @@ mod tests {
             true
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn base_shutdown_requires_a_guest_poweroff() {
+        for (guest, reason, succeeds) in [
+            (true, "guest-shutdown", true),
+            (true, "guest-panic", false),
+            (false, "host-qmp-quit", false),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let mut peer = BufReader::new(server);
+            reply(&mut peer, json!({"event": "POWERDOWN"}));
+            reply(
+                &mut peer,
+                json!({"event": "SHUTDOWN", "data": {"guest": guest, "reason": reason}}),
+            );
+            let mut monitor = Connection::new(client, Duration::from_secs(1)).unwrap();
+            assert_eq!(
+                monitor
+                    .wait_for_guest_shutdown(Instant::now() + Duration::from_secs(1))
+                    .is_ok(),
+                succeeds,
+                "{reason}"
+            );
+        }
     }
 
     #[test]

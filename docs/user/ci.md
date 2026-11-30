@@ -29,9 +29,9 @@ makes PowerShell exit with `23`, which fails the CI step with shell status `1`.
 
 ## Job deadline and cleanup
 
-`winvm run` installs Windows in a private directory under `$TMPDIR` or `/tmp`
-and generates the local account password for each job. To use local media,
-pass `--iso /absolute/path/to/windows.iso` before `--`.
+`winvm run` creates a private job directory under `$TMPDIR` or `/tmp`. For a
+fresh installation, it generates the local account password. To use local
+media, pass `--iso /absolute/path/to/windows.iso` before `--`.
 
 The default timeout is 45 minutes. `--timeout` sets one deadline for media
 retrieval, installation, provisioning, and command execution. A deadline
@@ -46,8 +46,37 @@ launcher death.
 
 The host caches the verified evaluation ISO under `$XDG_CACHE_HOME/winvm/media`,
 or `$HOME/.cache/winvm/media` by default. For recurring jobs, keep this
-directory on the runner with mode `0700` and the runner user as owner. Each
-job installs Windows on a fresh disk using the cached ISO.
+directory on the runner with mode `0700` and the runner user as owner. Plain
+`winvm run` installs Windows on a fresh disk using the cached ISO.
+
+## Reuse a prepared Windows installation
+
+Add `--base-cache` to the CI script to reuse an installation and its provisioned
+tools. Set the cache path before the job command.
+
+```bash
+base_cache="${XDG_CACHE_HOME:-$HOME/.cache}/winvm/bases"
+exec winvm run --base-cache "$base_cache" --timeout 65m -- cmd.exe /c ver
+```
+
+Keep the same cache path on the KVM runner across jobs. The cache and each
+disposable job are private to the runner account.
+
+On a cache miss, one job installs Windows, runs provisioning, and waits for a
+clean shutdown before publishing the base. Other jobs with the same key wait
+for it, then boot their own qcow2 overlays and private copies of the base's
+UEFI variables and TPM state. The key includes the ISO SHA-256, image
+selection, Nix profile, provisioning script, and packaged installer.
+
+For a local ISO, pass the same `--iso` to jobs using the base. A cached
+installation from the managed evaluation ISO can boot without the ISO file.
+The initial Windows account, password, and machine identity come from the
+base. For an interactive VM, use `winvm up --base-cache` with a fresh
+`--state-dir`. Supply a password file if that command needs to build the base.
+
+Keep the base at its original path until every overlay that uses it has been
+removed. If a build is interrupted, the next request for that base discards
+the incomplete build.
 
 ## Run your project's check
 

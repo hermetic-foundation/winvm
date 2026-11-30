@@ -1,3 +1,4 @@
+mod base;
 mod instance;
 mod job;
 mod job_result;
@@ -7,7 +8,7 @@ mod vm;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -22,8 +23,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one command in a fresh VM and discard the VM afterwards.
+    /// Run one command in a private VM and discard the VM afterwards.
     Run {
+        /// Reuse an installed Windows base from this private runner cache.
+        #[arg(long)]
+        base_cache: Option<PathBuf>,
         /// Return a JSON result with separate base64-encoded guest logs.
         #[arg(long)]
         json: bool,
@@ -38,6 +42,9 @@ enum Command {
     },
     /// Install a new VM or start an existing VM.
     Up {
+        /// Reuse an installed Windows base from this private runner cache.
+        #[arg(long)]
+        base_cache: Option<PathBuf>,
         /// Use a local LTSC ISO instead of downloading Microsoft's evaluation ISO.
         #[arg(long)]
         iso: Option<PathBuf>,
@@ -80,6 +87,8 @@ enum Command {
         #[arg(long)]
         deadline_ns: u64,
         #[arg(long, allow_hyphen_values = true)]
+        base_cache: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -88,6 +97,8 @@ enum Command {
     RunWorker {
         #[arg(long, allow_hyphen_values = true)]
         job_dir: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
         #[arg(last = true, required = true)]
@@ -107,37 +118,63 @@ fn run() -> Result<u8> {
     let cli = Cli::parse();
     let command = match cli.command {
         Command::Run {
+            base_cache,
             iso,
             timeout,
             argv,
             json,
-        } => return job::run(iso.as_deref(), timeout, &argv, json),
+        } => return job::run(iso.as_deref(), base_cache.as_deref(), timeout, &argv, json),
         Command::RunOwner {
             deadline_ns,
+            base_cache,
             iso,
             argv,
             json,
-        } => return job::own(iso.as_deref(), deadline_ns, &argv, json),
-        Command::RunWorker { job_dir, iso, argv } => {
-            job::work(&job_dir, iso.as_deref(), &argv)?;
+        } => {
+            return job::own(
+                iso.as_deref(),
+                base_cache.as_deref(),
+                deadline_ns,
+                &argv,
+                json,
+            );
+        }
+        Command::RunWorker {
+            job_dir,
+            base_cache,
+            iso,
+            argv,
+        } => {
+            job::work(&job_dir, iso.as_deref(), base_cache.as_deref(), &argv)?;
             return Ok(0);
         }
         command => command,
     };
     let (profile, profile_bytes) = instance::Profile::load()?;
-    let dir = match cli.state_dir {
-        Some(dir) => dir,
-        None => instance::default_directory(&profile.name)?,
+    let dir = match (&command, cli.state_dir) {
+        (_, Some(dir)) => dir,
+        (
+            Command::Up {
+                base_cache: Some(_),
+                ..
+            },
+            None,
+        ) => {
+            bail!("--base-cache requires --state-dir or WINVM_STATE_DIR for this job")
+        }
+        (_, None) => instance::default_directory(&profile.name)?,
     };
     let instance = instance::Instance::open(&dir, profile, profile_bytes)?;
     match command {
         Command::Up {
+            base_cache,
             iso,
             password_file,
             wait,
             timeout,
         } => vm::up(
             &instance,
+            base_cache.as_deref(),
             iso.as_deref(),
             password_file.as_deref(),
             wait,

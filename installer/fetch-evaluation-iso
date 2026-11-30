@@ -8,6 +8,11 @@ readonly size=5112850432
 
 fail() { printf 'fetch-evaluation-iso: %s\n' "$*" >&2; exit 1; }
 
+if [[ ${1-} == --print-sha256 && $# == 1 ]]; then
+    printf '%s\n' "$sha256"
+    exit 0
+fi
+
 if (( $# != 1 )) || [[ $1 != /* || $1 == */ ]]; then
     fail 'usage: fetch-evaluation-iso /absolute/path/to/windows.iso'
 fi

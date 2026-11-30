@@ -18,14 +18,26 @@ const POLL: Duration = Duration::from_millis(25);
 const RESULT_FILE: &str = "job-result.json";
 static CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-pub fn run(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) -> Result<u8> {
-    match launch(iso, timeout, argv, json) {
+pub fn run(
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    timeout: Duration,
+    argv: &[String],
+    json: bool,
+) -> Result<u8> {
+    match launch(iso, base_cache, timeout, argv, json) {
         Ok(status) => Ok(status),
         Err(error) => emit(JobReport::host_error(error), json),
     }
 }
 
-fn launch(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) -> Result<u8> {
+fn launch(
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    timeout: Duration,
+    argv: &[String],
+    json: bool,
+) -> Result<u8> {
     let deadline = monotonic_now()? + timeout;
     watch_for_cancellation()?;
 
@@ -43,7 +55,7 @@ fn launch(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) ->
     if json {
         command.arg("--json");
     }
-    append_guest_args(&mut command, iso, argv);
+    append_guest_args(&mut command, iso, base_cache, argv);
     crate::vm::start_session(&mut command);
 
     if monotonic_now()? >= deadline {
@@ -64,8 +76,15 @@ fn launch(iso: Option<&Path>, timeout: Duration, argv: &[String], json: bool) ->
     }
 }
 
-pub fn own(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) -> Result<u8> {
-    let result = own_job(iso, deadline_ns, argv, json).unwrap_or_else(JobReport::host_error);
+pub fn own(
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    deadline_ns: u64,
+    argv: &[String],
+    json: bool,
+) -> Result<u8> {
+    let result =
+        own_job(iso, base_cache, deadline_ns, argv, json).unwrap_or_else(JobReport::host_error);
     emit(result, json)
 }
 
@@ -81,7 +100,13 @@ fn exit_code(status: std::process::ExitStatus, process: &str) -> Result<u8> {
         .with_context(|| format!("{process} {status}"))
 }
 
-fn own_job(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) -> Result<JobReport> {
+fn own_job(
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    deadline_ns: u64,
+    argv: &[String],
+    json: bool,
+) -> Result<JobReport> {
     let deadline = Duration::from_nanos(deadline_ns);
     watch_for_cancellation()?;
     // Adopt orphaned VM and setup processes so they can be reaped before deleting state.
@@ -92,8 +117,8 @@ fn own_job(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) ->
         return Ok(reason.report());
     }
     let dir = job_directory()?;
-    let mut outcome =
-        run_worker(&dir, iso, argv, deadline, json).unwrap_or_else(JobReport::host_error);
+    let mut outcome = run_worker(&dir, iso, base_cache, argv, deadline, json)
+        .unwrap_or_else(JobReport::host_error);
     if let Err(error) =
         fs::remove_dir_all(&dir).with_context(|| format!("remove job state {}", dir.display()))
     {
@@ -102,11 +127,16 @@ fn own_job(iso: Option<&Path>, deadline_ns: u64, argv: &[String], json: bool) ->
     Ok(outcome)
 }
 
-pub fn work(dir: &Path, iso: Option<&Path>, argv: &[String]) -> Result<()> {
+pub fn work(
+    dir: &Path,
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    argv: &[String],
+) -> Result<()> {
     let result = (|| {
         let (profile, profile_bytes) = crate::instance::Profile::load()?;
         let instance = crate::instance::Instance::open(dir, profile, profile_bytes)?;
-        crate::vm::run_job(&instance, iso, argv)
+        crate::vm::run_job(&instance, iso, base_cache, argv)
     })();
     let file = File::create_new(dir.join(RESULT_FILE)).context("create worker result")?;
     JobReport::from_guest(result).write_json(BufWriter::new(file))
@@ -123,9 +153,17 @@ fn job_directory() -> Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
 }
 
-fn append_guest_args(command: &mut Command, iso: Option<&Path>, argv: &[String]) {
+fn append_guest_args(
+    command: &mut Command,
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    argv: &[String],
+) {
     if let Some(iso) = iso {
         command.arg("--iso").arg(iso);
+    }
+    if let Some(cache) = base_cache {
+        command.arg("--base-cache").arg(cache);
     }
     command.arg("--").args(argv);
 }
@@ -133,6 +171,7 @@ fn append_guest_args(command: &mut Command, iso: Option<&Path>, argv: &[String])
 fn run_worker(
     dir: &Path,
     iso: Option<&Path>,
+    base_cache: Option<&Path>,
     argv: &[String],
     deadline: Duration,
     json: bool,
@@ -146,7 +185,7 @@ fn run_worker(
     if json {
         command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
     }
-    append_guest_args(&mut command, iso, argv);
+    append_guest_args(&mut command, iso, base_cache, argv);
     crate::vm::start_session(&mut command);
     crate::vm::kill_on_parent_exit(&mut command);
 

@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,12 +10,15 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::base;
 use crate::instance::{InstallPassword, Instance};
 use crate::protocol::{Connection, GuestOutput};
 
 const RETRY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const BASE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+const TPM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const QMP: &str = "qmp.sock";
 const AGENT: &str = "agent.sock";
 const TPM: &str = "tpm.sock";
@@ -37,24 +40,36 @@ pub struct Status {
 
 pub fn up(
     instance: &Instance,
+    base_cache: Option<&Path>,
     iso: Option<&Path>,
     password: Option<&Path>,
     wait: bool,
     timeout: Duration,
 ) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     {
         let commands = instance.lockfile("commands.lock")?;
-        lock_until(&commands, Instant::now() + timeout)?;
+        lock_until(&commands, deadline)?;
         instance.check_profile()?;
         if !live(instance)? {
             require_kvm()?;
             if !instance.prepared()? {
-                instance.prepare(
-                    iso,
-                    InstallPassword::File(password.context(
-                        "provide --password-file or WINVM_PASSWORD_FILE for the local account",
-                    )?),
-                )?;
+                if let Some(cache) = base_cache {
+                    base::prepare_job(
+                        instance,
+                        cache,
+                        iso,
+                        password.map(InstallPassword::File),
+                        Some(deadline),
+                    )?;
+                } else {
+                    instance.prepare(
+                        iso,
+                        InstallPassword::File(password.context(
+                            "provide --password-file or WINVM_PASSWORD_FILE for the local account",
+                        )?),
+                    )?;
+                }
             }
             start(instance, VmLifetime::Persistent)?;
         }
@@ -65,9 +80,18 @@ pub fn up(
     Ok(())
 }
 
-pub fn run_job(instance: &Instance, iso: Option<&Path>, argv: &[String]) -> Result<GuestOutput> {
+pub fn run_job(
+    instance: &Instance,
+    iso: Option<&Path>,
+    base_cache: Option<&Path>,
+    argv: &[String],
+) -> Result<GuestOutput> {
     require_kvm()?;
-    instance.prepare(iso, InstallPassword::Generated)?;
+    if let Some(cache) = base_cache {
+        base::prepare_job(instance, cache, iso, Some(InstallPassword::Generated), None)?;
+    } else {
+        instance.prepare(iso, InstallPassword::Generated)?;
+    }
     start(instance, VmLifetime::Job)?;
     wait_for_windows(instance, None)?;
     exec(instance, argv, None)
@@ -172,7 +196,7 @@ pub fn stop(instance: &Instance, timeout: Duration, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
+fn supervisor_command(instance: &Instance) -> Result<Command> {
     let log = File::create(instance.path("vm.log"))?;
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -181,15 +205,44 @@ fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
         .arg("supervise")
         .env_remove("WINVM_PASSWORD_FILE")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?);
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    Ok(command)
+}
+
+fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
+    let mut command = supervisor_command(instance)?;
     match lifetime {
-        VmLifetime::Persistent => {
-            command.stderr(log);
-            start_session(&mut command);
+        VmLifetime::Persistent => start_session(&mut command),
+        VmLifetime::Job => {
+            command.stderr(Stdio::inherit());
+            kill_on_parent_exit(&mut command);
         }
-        VmLifetime::Job => kill_on_parent_exit(&mut command),
     }
     let mut child = command.spawn().context("launch VM supervisor")?;
+    wait_for_start(instance, &mut child)
+}
+
+pub fn install_base(instance: &Instance, deadline: Option<Instant>) -> Result<()> {
+    let mut child =
+        spawn_owned(&mut supervisor_command(instance)?).context("launch base VM supervisor")?;
+    wait_for_start(instance, &mut child.0)?;
+    wait_for_windows(instance, deadline)?;
+
+    let deadline = Instant::now() + BASE_SHUTDOWN_TIMEOUT;
+    let mut monitor = qmp(instance).context("connect to the base VM monitor")?;
+    let lock = instance.lockfile("agent.lock")?;
+    lock_until(&lock, deadline)?;
+    let mut guest = agent(instance, IO_TIMEOUT)?;
+    guest.request_guest_shutdown()?;
+    monitor.wait_for_guest_shutdown(deadline)?;
+    let status =
+        wait_for_exit(&mut child.0, deadline).context("wait for the base VM supervisor")?;
+    ensure!(status.success(), "base VM supervisor exited ({status})");
+    Ok(())
+}
+
+fn wait_for_start(instance: &Instance, child: &mut Child) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(mut monitor) = qmp(instance)
@@ -277,11 +330,14 @@ pub fn supervise(instance: &Instance) -> Result<()> {
     drop(monitor);
 
     let mut needs_install_check = install;
-    while qemu.0.try_wait()?.is_none() {
-        ensure!(
-            tpm.0.try_wait()?.is_none(),
-            "swtpm stopped while the VM was running"
-        );
+    let result = loop {
+        if let Some(result) = qemu.0.try_wait()? {
+            break result;
+        }
+        if tpm.0.try_wait()?.is_some() {
+            break wait_for_exit(&mut qemu.0, Instant::now() + TPM_EXIT_TIMEOUT)
+                .context("swtpm stopped while the VM was running")?;
+        }
         if needs_install_check && let Ok(result) = provisioning_state(instance) {
             match result {
                 Provisioning::Pending => {}
@@ -301,12 +357,14 @@ pub fn supervise(instance: &Instance) -> Result<()> {
             }
         }
         thread::sleep(Duration::from_secs(1));
-    }
-    let result = qemu.0.wait()?;
+    };
     if instance.installed()? {
         retire_media(instance)?;
     }
     ensure!(result.success(), "QEMU exited ({result})");
+    let result = wait_for_exit(&mut tpm.0, Instant::now() + TPM_EXIT_TIMEOUT)
+        .context("wait for swtpm after QEMU shutdown")?;
+    ensure!(result.success(), "swtpm exited ({result})");
     Ok(())
 }
 
@@ -504,7 +562,7 @@ fn wait_for_windows(instance: &Instance, deadline: Option<Instant>) -> Result<()
         }
         ensure!(
             deadline.is_none_or(|deadline| Instant::now() < deadline),
-            "Windows did not become ready before the timeout; the VM is still running"
+            "Windows did not become ready before the timeout"
         );
         thread::sleep(RETRY);
     }
@@ -522,7 +580,7 @@ fn try_lock(file: &File) -> Result<bool> {
     }
 }
 
-fn lock_until(file: &File, deadline: Instant) -> Result<()> {
+pub fn lock_until(file: &File, deadline: Instant) -> Result<()> {
     loop {
         ensure!(
             Instant::now() < deadline,
@@ -531,6 +589,19 @@ fn lock_until(file: &File, deadline: Instant) -> Result<()> {
         if try_lock(file)? {
             return Ok(());
         }
+        thread::sleep(RETRY);
+    }
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "process did not exit before the timeout"
+        );
         thread::sleep(RETRY);
     }
 }

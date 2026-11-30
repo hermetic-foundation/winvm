@@ -207,7 +207,9 @@ class JobLifecycle(unittest.TestCase):
         self.children = {}
         self.addCleanup(self.cleanup_children)
 
-    def start_job(self, scenario, timeout, gate=None, preexec_fn=None, json_result=False):
+    def start_job(
+        self, scenario, timeout, gate=None, preexec_fn=None, *, cache=None, json_result=False
+    ):
         events = self.root / f"{len(self.children)}.jsonl"
         events.touch()
         env = {
@@ -225,6 +227,7 @@ class JobLifecycle(unittest.TestCase):
         process = subprocess.Popen(
             [
                 BINARY, "run", "--iso", str(self.iso), "--timeout", timeout,
+                *(["--base-cache", str(cache)] if cache is not None else []),
                 *(["--json"] if json_result else []),
                 "--", "job.exe", "one argument", "",
             ],
@@ -343,6 +346,37 @@ class JobLifecycle(unittest.TestCase):
         self.assertIsNone(result["exitCode"])
         self.assertIn("Windows media preparation failed", result["error"])
         self.assert_reclaimed(job)
+
+    def test_cache_waiter_timeout_leaves_the_builder_running(self):
+        cache = self.root / "base-cache"
+        builder = self.start_job("prepare-timeout", "15s", cache=cache)
+        self.wait_event(builder, "descendant")
+        entry, = cache.iterdir()
+        abandoned, = entry.glob("build-*")
+
+        waiter = self.start_job("success", "1s", cache=cache, json_result=True)
+        stdout, stderr = waiter.communicate(timeout=5)
+        self.assertEqual(waiter.returncode, 124, (stdout, stderr))
+        result = json.loads(stdout)
+        self.assertEqual(result["outcome"], "timeout")
+        self.assertIn("job deadline exceeded", result["error"])
+        self.assertEqual(self.events(waiter), [])
+        self.assertIsNone(builder.poll())
+        self.assertTrue(abandoned.is_dir())
+
+        builder.send_signal(signal.SIGTERM)
+        stdout, stderr = builder.communicate(timeout=5)
+        self.assertEqual(builder.returncode, 143, (stdout, stderr))
+        self.assert_reclaimed(builder)
+        self.assertFalse((entry / "base").exists())
+
+        retry = self.start_job("setup-failed", "5s", cache=cache)
+        stdout, stderr = retry.communicate(timeout=5)
+        self.assertEqual(retry.returncode, 125, (stdout, stderr))
+        self.assertIn(b"Windows media preparation failed", stderr)
+        self.assert_reclaimed(retry)
+        self.assertFalse(abandoned.exists())
+        self.assertFalse((entry / "base").exists())
 
     def test_readiness_timeout_reclaims_qemu_and_tpm(self):
         job = self.start_job("unready", "4s")

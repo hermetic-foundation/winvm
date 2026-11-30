@@ -80,12 +80,23 @@ printed by the test and use the package that ran it.
 ./result/bin/winvm --state-dir "$work_dir/state" stop --timeout 4m
 ```
 
+To check prepared base reuse, also put `qemu-img` on `PATH`.
+
+```sh
+bash tests/prepared-base-e2e.sh ./result/bin/winvm
+```
+
+This test boots concurrent jobs from the same installed Windows base. It
+checks that both boot with matching UEFI and TPM state and that job writes
+stay in their own overlays.
+
 ## Find the code for a change
 
 | Change | Start here |
 | --- | --- |
 | CLI commands, flags, and defaults | [CLI entry point](../../src/main.rs) |
 | Per-instance disk, media, and profile | [Instance management](../../src/instance.rs) |
+| Prepared bases and job overlays | [Base cache](../../src/base.rs) |
 | QEMU startup, readiness, shutdown, and guest commands | [VM lifecycle](../../src/vm.rs) and [QEMU protocol clients](../../src/protocol.rs) |
 | Unattended setup and guest provisioning | [Media builder](../../installer/prepare-media), [answer template](../../installer/Autounattend.xml.in), and [Windows bootstrap](../../installer/bootstrap.ps1) |
 | Downstream flake options, runtime dependencies, and VirtIO media | [Package builder](../../nix/mk-vm.nix) and [guest-tools ISO](../../nix/guest-tools.nix) |
