@@ -9,6 +9,7 @@ Enter the development shell and run the Rust checks for your checkout.
 ```sh
 nix develop
 cargo fmt --check
+cargo fmt --manifest-path media/Cargo.toml --check
 cargo test --locked
 ```
 
@@ -101,5 +102,6 @@ stay in their own overlays.
 | Per-instance disk, media, and profile | [Instance management](../../src/instance.rs) |
 | Prepared bases and job overlays | [Base cache](../../src/base.rs) |
 | QEMU startup, readiness, shutdown, and guest commands | [VM lifecycle](../../src/vm.rs) and [QEMU protocol clients](../../src/protocol.rs) |
-| Unattended setup and guest provisioning | [Media builder](../../installer/prepare-media), [answer template](../../installer/Autounattend.xml.in), and [Windows bootstrap](../../installer/bootstrap.ps1) |
+| Install media and unattended answers | [Media builder](../../installer/prepare-media), [Rust media helper](../../media/src/main.rs), and [answer template](../../installer/Autounattend.xml.in) |
+| Guest provisioning | [Windows bootstrap](../../installer/bootstrap.ps1) |
 | Downstream flake options, runtime dependencies, and VirtIO media | [Package builder](../../nix/mk-vm.nix) and [guest-tools ISO](../../nix/guest-tools.nix) |
