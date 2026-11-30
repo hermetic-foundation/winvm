@@ -87,8 +87,10 @@ expect_failure 'public output' "$builder" "$work/source.iso" "$work/rejected" wi
 chmod 700 "$work/rejected"
 expect_failure 'invalid account' "$builder" "$work/source.iso" "$work/rejected" 'bad/name' "$work/password" "$image_name"
 expect_failure 'reserved account' "$builder" "$work/source.iso" "$work/rejected" None "$work/password" "$image_name"
-expect_failure 'Unicode case variant of reserved account' "$builder" "$work/source.iso" "$work/rejected" ſYSTEM "$work/password" "$image_name"
-grep -q 'invalid local account name' "$work/failure.err"
+for reserved in ſYSTEM Gueﬅ Gueﬆ; do
+    expect_failure 'Unicode case variant of reserved account' "$builder" "$work/source.iso" "$work/rejected" "$reserved" "$work/password" "$image_name"
+    grep -q 'invalid local account name' "$work/failure.err"
+done
 
 cp "$work/source.iso" "$work/bad-catalog.iso"
 printf '\0\0' | dd of="$work/bad-catalog.iso" bs=1 seek="$((catalog_lba * 2048 + 28))" conv=notrunc status=none

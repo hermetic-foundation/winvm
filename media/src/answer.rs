@@ -66,8 +66,8 @@ fn validate_account(account: &str) -> Result<()> {
         "SYSTEM",
         "NONE",
     ];
-    // Unicode case folding maps long s to ASCII s.
-    let folded = account.replace('ſ', "s");
+    // Unicode case folding maps these characters to s and st in the reserved names.
+    let folded = account.replace('ſ', "s").replace(['ﬅ', 'ﬆ'], "st");
     ensure!(
         !account.is_empty()
             && account.encode_utf16().count() <= 20
