@@ -34,6 +34,23 @@ Commercial media is available through [Microsoft Volume Licensing](https://learn
 For a project that requires a specific ISO digest or image name, set those
 options in its [flake profile](flake.md).
 
+## Open the Windows console
+
+From a Linux desktop with X11 or Xwayland, run this command to open a window
+for the VM.
+
+```sh
+winvm up --gui
+```
+
+The command starts the VM if needed. Add `--wait` to wait for Windows to
+become ready in the terminal while the window shows Setup. Closing the window
+leaves the VM running. Run `winvm up --gui` again to reopen it.
+
+If the window fails to open, check `viewer.log` in the VM's state directory.
+If the VM is still running from before console support was added, shut it
+down with `winvm stop`, then run `winvm up --gui`.
+
 ## Check readiness and run a command
 
 ```sh

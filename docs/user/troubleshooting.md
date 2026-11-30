@@ -28,8 +28,10 @@ tail -n 50 -- "$state_dir/vm.log"
 ```
 
 A readiness timeout leaves the regular VM running. If its state is `running`,
-you can give setup more time with `winvm up --wait --timeout 15m`. To shut
-it down, use `winvm stop --timeout 4m`. If Windows cannot shut down and you
+use `winvm up --wait --timeout 15m` to give Setup more time. On a Linux desktop,
+use `winvm up --gui` to see where Setup is in the
+[Windows console](operate.md#open-the-windows-console). To shut the VM down,
+use `winvm stop --timeout 4m`. If Windows cannot shut down and you
 accept losing unsaved changes, `winvm stop --force` powers it off.
 
 ## The profile changed or setup was interrupted
