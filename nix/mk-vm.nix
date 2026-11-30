@@ -67,6 +67,7 @@ let
           lib.makeBinPath [
             pkgs._7zz
             pkgs.coreutils
+            pkgs.diffutils
             pkgs.perl
             pkgs.wimlib
             pkgs.xorriso

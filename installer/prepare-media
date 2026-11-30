@@ -19,7 +19,7 @@ provision=${6-}
 alternate_image=${7-}
 assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
-for tool in perl xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln; do
+for tool in perl xorriso wimlib-imagex cp chmod stat realpath mkdir mktemp rm ln cmp; do
     command -v "$tool" >/dev/null || fail "required tool not found: $tool"
 done
 if command -v 7zz >/dev/null; then
@@ -113,8 +113,7 @@ xorriso -as mkisofs -quiet -iso-level 3 -J -joliet-long -r -V WINVM \
     -o "$stage/answer.iso" "$stage/answer" >"$stage/answer.log" 2>&1 || fail 'could not create answer ISO'
 chmod 600 -- "$stage/answer.iso"
 "$sevenzip" x -so -bd -bb0 -y -spd -- "$stage/answer.iso" Autounattend.xml >"$stage/answer-check.xml" 2>"$stage/extract.log" || fail 'could not verify answer ISO'
-perl -e 'local $/; open my $a, "<:raw", $ARGV[0] or die "answer read failed\n"; open my $b, "<:raw", $ARGV[1] or die "answer read failed\n"; die "answer ISO round-trip failed\n" unless <$a> eq <$b>;' \
-    "$stage/answer/Autounattend.xml" "$stage/answer-check.xml"
+cmp -s -- "$stage/answer/Autounattend.xml" "$stage/answer-check.xml" || fail 'answer ISO round-trip failed'
 
 ln -T -- "$stage/setup.iso" "$output/setup.iso"
 published_setup=true
