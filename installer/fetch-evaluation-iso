@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+readonly url='https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_en-us.iso'
+readonly sha256=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68
+readonly size=5112850432
+
+fail() { printf 'fetch-evaluation-iso: %s\n' "$*" >&2; exit 1; }
+
+if (( $# != 1 )) || [[ $1 != /* || $1 == */ ]]; then
+    fail 'usage: fetch-evaluation-iso /absolute/path/to/windows.iso'
+fi
+
+iso=$1
+cache=$(dirname -- "$iso")
+partial=$iso.part
+lock=$iso.lock
+
+mkdir -p -- "$cache" || fail 'could not create the ISO cache directory'
+[[ -d $cache && ! -L $cache && -O $cache ]] || fail 'ISO cache must be a directory owned by the current user'
+mode=$(stat -c '%a' -- "$cache")
+(( (8#$mode & 077) == 0 )) || fail "ISO cache directory must be private (chmod 700 '$cache')"
+
+require_regular_if_present() {
+    local path=$1
+    if [[ -e $path || -L $path ]]; then
+        [[ -f $path && ! -L $path && -O $path ]] || fail "unsafe ISO cache entry '$path'"
+    fi
+}
+
+verified() {
+    local path=$1 digest
+    [[ -f $path && $(stat -c '%s' -- "$path") == "$size" ]] || return 1
+    digest=$(sha256sum <"$path") || return 1
+    [[ ${digest%% *} == "$sha256" ]]
+}
+
+require_regular_if_present "$lock"
+exec {lock_fd}>>"$lock"
+flock --exclusive "$lock_fd" || fail 'could not lock the ISO cache'
+require_regular_if_present "$iso"
+if verified "$iso"; then
+    printf 'fetch-evaluation-iso: using verified cached Windows LTSC evaluation ISO\n' >&2
+    exit 0
+fi
+
+require_regular_if_present "$partial"
+if ! verified "$partial"; then
+    if [[ -e $partial ]]; then
+        [[ $(stat -c '%h' -- "$partial") == 1 ]] || fail "unsafe partial ISO '$partial'"
+        if (( $(stat -c '%s' -- "$partial") >= size )); then
+            rm -- "$partial"
+        fi
+    fi
+    printf 'fetch-evaluation-iso: downloading the Windows LTSC evaluation ISO from Microsoft (4.8 GiB)\n' >&2
+    curl --disable --fail --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 7200 \
+        --max-filesize "$size" --continue-at - --output "$partial" -- "$url" \
+        || fail 'download failed. Retry to resume or pass --iso with a local image'
+    if ! verified "$partial"; then
+        rm -f -- "$partial"
+        fail 'downloaded ISO failed SHA-256 or size verification. Retry or pass --iso with a local image'
+    fi
+fi
+
+mv -fT -- "$partial" "$iso"
+printf 'fetch-evaluation-iso: verified and cached the Windows LTSC evaluation ISO\n' >&2
