@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 
 use crate::instance::{
-    InstallDigests, InstallMedia, Instance, Staging, digest, installer, lockfile,
+    InstallDigests, InstallMedia, InstallPassword, Instance, Staging, digest, installer, lockfile,
     open_private_directory, sha256_file,
 };
 use crate::vm;
@@ -20,8 +20,8 @@ pub fn prepare_job(
     job: &Instance,
     cache: &Path,
     iso: Option<&Path>,
-    password: Option<&Path>,
-    deadline: Instant,
+    password: Option<InstallPassword<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let root = open_private_directory(cache).context("open the Windows base cache")?;
     let media = job.install_media(iso)?;
@@ -45,7 +45,11 @@ pub fn prepare_job(
     let base = PreparedBase(entry_path.join("base"));
     {
         let lock = lockfile(&entry_path.join("build.lock"))?;
-        vm::lock_until(&lock, deadline).context("wait for the Windows base cache")?;
+        match deadline {
+            Some(deadline) => vm::lock_until(&lock, deadline),
+            None => lock.lock().map_err(Into::into),
+        }
+        .context("wait for the Windows base cache")?;
         remove_abandoned_builds(&entry_path)?;
         match fs::symlink_metadata(&base.0) {
             Ok(metadata) => ensure!(

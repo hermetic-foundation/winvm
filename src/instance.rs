@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::Deserialize;
 
 const LTSC_IMAGE: &str = "Windows 11 Enterprise LTSC";
@@ -57,6 +59,11 @@ pub fn digest(output: Output) -> Result<String> {
     let hash = output.stdout.get(..64).context("incomplete SHA-256")?;
     ensure!(hash.iter().all(u8::is_ascii_hexdigit), "invalid SHA-256");
     Ok(std::str::from_utf8(hash)?.to_ascii_lowercase())
+}
+
+pub enum InstallPassword<'a> {
+    File(&'a Path),
+    Generated,
 }
 
 #[derive(Clone, Deserialize)]
@@ -211,11 +218,11 @@ impl Instance {
         })
     }
 
-    pub fn prepare(&self, iso: Option<&Path>, password_file: &Path) -> Result<()> {
+    pub fn prepare(&self, iso: Option<&Path>, password: InstallPassword<'_>) -> Result<()> {
         let media = self.install_media(iso)?;
         self.prepare_install(
             &media,
-            password_file,
+            password,
             InstallDigests {
                 iso: self.profile.iso_sha256.as_deref(),
                 provision: None,
@@ -226,11 +233,14 @@ impl Instance {
     pub fn prepare_install(
         &self,
         media: &InstallMedia<'_>,
-        password_file: &Path,
+        password: InstallPassword<'_>,
         digests: InstallDigests<'_>,
     ) -> Result<()> {
         ensure!(!self.prepared()?, "instance was already prepared");
-        let password = read_password(password_file)?;
+        let password = match password {
+            InstallPassword::File(path) => read_password(path)?,
+            InstallPassword::Generated => generate_password()?,
+        };
         let iso = match &media.local_iso {
             Some(path) => path.clone(),
             None => evaluation_iso()?,
@@ -369,6 +379,14 @@ fn evaluation_iso() -> Result<PathBuf> {
         "evaluation ISO fetch failed. Supply a local ISO with --iso"
     );
     Ok(iso)
+}
+
+fn generate_password() -> Result<Vec<u8>> {
+    let mut random = [0_u8; 24];
+    File::open("/dev/urandom")?
+        .read_exact(&mut random)
+        .context("generate the temporary Windows password")?;
+    Ok(format!("Aa1!{}", STANDARD_NO_PAD.encode(random)).into_bytes())
 }
 
 fn read_password(path: &Path) -> Result<Vec<u8>> {

@@ -10,40 +10,8 @@ Save the following as `ci/windows-smoke.sh` in the project that exports your
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-umask 077
 
-job=$(mktemp -d)
-export WINVM_STATE_DIR="$job/state"
-export WINVM_PASSWORD_FILE="$job/password"
-printf 'Job VM state: %s\n' "$WINVM_STATE_DIR"
-
-cleanup() {
-	local result=$?
-	trap - EXIT
-	trap 'result=130' INT
-	trap 'result=143' TERM
-	if (( result == 0 )); then
-		winvm stop --timeout 4m || result=$?
-	fi
-	if (( result != 0 )) && ! winvm stop --force --timeout 10s; then
-		printf 'Could not stop the VM. Its private state is at %s\n' "$WINVM_STATE_DIR" >&2
-		exit "$result"
-	fi
-	if ! rm -rf -- "$job" && (( result == 0 )); then
-		result=1
-	fi
-	exit "$result"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-random=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
-printf 'Aa1!%s\n' "$random" >"$WINVM_PASSWORD_FILE"
-unset random
-
-winvm up --wait --timeout 60m
-winvm exec --timeout 5m -- powershell.exe -NoProfile -NonInteractive -Command '
+exec winvm run --timeout 65m -- powershell.exe -NoProfile -NonInteractive -Command '
 	if (-not (Confirm-SecureBootUEFI -ErrorAction Stop)) { exit 23 }
 	Write-Output "Secure Boot is on"
 '
@@ -58,34 +26,41 @@ nix shell .#windows-ci --command bash ci/windows-smoke.sh
 
 The job prints `Secure Boot is on` on success. A disabled Secure Boot setting
 makes PowerShell exit with `23`, which fails the CI step with the same status.
-The cleanup trap powers off this disposable guest on failure or cancellation.
-Configure the runner to send `TERM` to the step's process group and allow time
-for cleanup before a hard kill. After a hard kill on a persistent runner,
-use the same package and job state directory with `winvm stop --force` before
-removing the state.
+
+## Job deadline and cleanup
+
+`winvm run` creates a private job directory under `$TMPDIR` or `/tmp`. For a
+fresh installation, it generates the local account password. To use local
+media, pass `--iso /absolute/path/to/windows.iso` before `--`.
+
+The default timeout is 45 minutes. `--timeout` sets one deadline for media
+retrieval, installation, provisioning, and command execution. A deadline or
+host error returns status `125`. Cancellation by `SIGINT`, `SIGTERM`,
+`SIGHUP`, or `SIGQUIT` returns 128 plus the signal number.
+
+When the job ends, `winvm` powers off the VM, waits for its processes to
+exit, and removes its state. A separate cleanup process also handles
+launcher death.
 
 ## Reuse the installer download
 
 The host caches the verified evaluation ISO under `$XDG_CACHE_HOME/winvm/media`,
 or `$HOME/.cache/winvm/media` by default. For recurring jobs, keep this
 directory on the runner with mode `0700` and the runner user as owner. Plain
-`winvm up` installs Windows on each fresh job disk. Keep the job directory
-private. The disk and the answer ISO created during setup can contain credentials.
+`winvm run` installs Windows on a fresh disk using the cached ISO.
 
 ## Reuse a prepared Windows installation
 
-If your pinned package lists `--base-cache` in `winvm up --help`, you can
-reuse an installation and its provisioned tools. Replace the `winvm up` line
-in the CI script with these lines.
+Add `--base-cache` to the CI script to reuse an installation and its provisioned
+tools. Set the cache path before the job command.
 
 ```bash
 base_cache="${XDG_CACHE_HOME:-$HOME/.cache}/winvm/bases"
-winvm up --base-cache "$base_cache" --wait --timeout 60m
+exec winvm run --base-cache "$base_cache" --timeout 65m -- cmd.exe /c ver
 ```
 
-Keep the same cache path on the KVM runner across jobs. Keep using a fresh
-`WINVM_STATE_DIR` for each job. The cache and job state are private to the
-runner account.
+Keep the same cache path on the KVM runner across jobs. The cache and each
+disposable job are private to the runner account.
 
 On a cache miss, one job installs Windows, runs provisioning, and waits for a
 clean shutdown before publishing the base. Other jobs with the same key wait
@@ -96,22 +71,23 @@ selection, Nix profile, provisioning script, and packaged installer.
 For a local ISO, pass the same `--iso` to jobs using the base. A cached
 installation from the managed evaluation ISO can boot without the ISO file.
 The initial Windows account, password, and machine identity come from the
-base. The password file is required only to build a base.
+base. For an interactive VM, use `winvm up --base-cache` with a fresh
+`--state-dir`. Supply a password file if that command needs to build the base.
 
 Keep the base at its original path until every overlay that uses it has been
-removed. The cleanup trap removes each job's state after its VM stops.
+removed. If a build is interrupted, the next request for that base discards
+the incomplete build.
 
 ## Run your project's check
 
-Replace the PowerShell command with a check that runs inside Windows. The
-guest agent runs it as a service account. The guest has no network adapter or
-shared checkout. For a short script kept in your repository, pass its contents
-from the host as one argument. In the CI script above, replace the `winvm exec`
-command with these lines.
+Replace the PowerShell command with a check that runs under the Windows guest
+service account. The guest has no network adapter or shared checkout. For a
+short script kept in your repository, pass its contents as one argument. In
+the CI script above, replace the `exec winvm run` command with these lines.
 
 ```bash
 check=$(cat ci/check.ps1)
-winvm exec -- powershell.exe -NoProfile -NonInteractive -Command "$check"
+exec winvm run --timeout 65m -- powershell.exe -NoProfile -NonInteractive -Command "$check"
 ```
 
 This passes the script text only. Any files it reads must exist in Windows.

@@ -26,7 +26,6 @@ done
 umask 077
 work_dir=$(mktemp -d -t winvm-base-e2e.XXXXXXXXXX)
 cache=$work_dir/cache
-password=$work_dir/password
 unset WINVM_PASSWORD_FILE
 install_pid=
 
@@ -52,7 +51,6 @@ cleanup() {
                     job "$name" stop --force --timeout 15s >>"$work_dir/$name-cleanup.log" 2>&1 || true
             fi
         done
-        rm -f -- "$password"
         printf 'Failure logs and VM state are in %s\n' "$work_dir" >&2
     fi
 }
@@ -60,13 +58,17 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-printf 'Aa1!%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" >"$password"
-printf 'Installing the base and starting job A\n'
-job a up --base-cache "$cache" "${media_args[@]}" --password-file "$password" --wait --timeout 60m \
-    >"$work_dir/a-up.log" 2>&1 &
+mkdir "$work_dir/run-tmp"
+printf 'Installing the base with a disposable run job\n'
+(
+    umask 022
+    export TMPDIR="$work_dir/run-tmp"
+    exec "$winvm" run --base-cache "$cache" "${media_args[@]}" --timeout 60m -- \
+        powershell.exe -NoProfile -NonInteractive -Command "[Console]::Out.Write('prepared Windows')"
+) >"$work_dir/run-stdout" 2>"$work_dir/run-stderr" &
 install_pid=$!
 start_deadline=$((SECONDS + 120))
-until grep -q 'installing the Windows base' "$work_dir/a-up.log"; do
+until grep -q 'installing the Windows base' "$work_dir/run-stderr"; do
     if ! kill -0 "$install_pid" 2>/dev/null || (( SECONDS >= start_deadline )); then
         printf 'The first job did not begin installing the base.\n' >&2
         exit 1
@@ -74,13 +76,17 @@ until grep -q 'installing the Windows base' "$work_dir/a-up.log"; do
     sleep 1
 done
 
-printf 'Starting job B while job A prepares the base\n'
+printf 'Starting job B while the run job prepares the base\n'
 XDG_CACHE_HOME="$work_dir/unused-iso-cache" \
     job b up --base-cache "$cache" "${media_args[@]}" --wait --timeout 60m >"$work_dir/b-up.log" 2>&1
 wait "$install_pid"
 install_pid=
-rm -- "$password"
+printf '%s' 'prepared Windows' | cmp - "$work_dir/run-stdout"
+[[ -z $(find "$work_dir/run-tmp" -mindepth 1 -maxdepth 1 -print -quit) ]]
 [[ ! -e $work_dir/unused-iso-cache ]]
+
+printf 'Starting job A while job B is running\n'
+job a up --base-cache "$cache" "${media_args[@]}" --wait --timeout 5m >"$work_dir/a-up.log" 2>&1
 
 shopt -s nullglob
 bases=("$cache"/*/base)

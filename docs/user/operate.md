@@ -65,11 +65,11 @@ packaged CLI for a single command.
 
 | Setting | Purpose | Default |
 | --- | --- | --- |
-| `WINVM_STATE_DIR` or global `--state-dir` | Private directory for one VM, including its disk and `vm.log` | `$XDG_STATE_HOME/winvm/<profile-name>`, normally `~/.local/state/winvm/winvm` for the default profile |
+| `WINVM_STATE_DIR` or global `--state-dir` | Private directory for a persistent VM, including its disk and `vm.log` | `$XDG_STATE_HOME/winvm/<profile-name>`, normally `~/.local/state/winvm/winvm` for the default profile |
 | `XDG_CACHE_HOME` | Parent of the verified evaluation ISO cache on the host | `~/.cache`, with media in `winvm/media/` beneath it |
 | `WINVM_PASSWORD_FILE` or `up --password-file` | Initial local account password on first install | Supply a file when installing |
 
 Keep the state directory private (mode `0700`). The generated answer ISO
 contains the password during installation. Reuse the original flake profile
-for an existing instance. Set a distinct state directory for each VM you want
-to run at the same time. [Downstream flake profiles](flake.md)
+for an existing instance. Set a distinct state directory for each persistent
+VM you want to run at the same time. [Downstream flake profiles](flake.md)
