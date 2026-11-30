@@ -95,5 +95,6 @@ pkgs.runCommand name
       --set WINVM_PROFILE ${profile} \
       --set WINVM_PREPARE_MEDIA ${installer}/prepare-media \
       --set WINVM_FETCH_EVALUATION_ISO ${installer}/fetch-evaluation-iso \
+      --set WINVM_VNCVIEWER ${pkgs.tigervnc}/bin/vncviewer \
       --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils ]}
   ''

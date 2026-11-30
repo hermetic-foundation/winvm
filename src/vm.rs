@@ -23,6 +23,7 @@ const TPM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const QMP: &str = "qmp.sock";
 const AGENT: &str = "agent.sock";
 const TPM: &str = "tpm.sock";
+const CONSOLE: &str = "console.sock";
 
 enum VmLifetime {
     Persistent,
@@ -49,9 +50,19 @@ pub fn up(
     base_cache: Option<&Path>,
     iso: Option<&Path>,
     password: Option<&Path>,
+    gui: bool,
     wait: bool,
     timeout: Duration,
 ) -> Result<()> {
+    let viewer = if gui {
+        ensure!(
+            std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()),
+            "--gui requires an X11 display. Run it from a graphical Linux session"
+        );
+        Some(std::env::var_os("WINVM_VNCVIEWER").context("launch the packaged winvm command")?)
+    } else {
+        None
+    };
     let deadline = Instant::now() + timeout;
     {
         let commands = instance.lockfile("commands.lock")?;
@@ -79,10 +90,56 @@ pub fn up(
             }
             start(instance, VmLifetime::Persistent)?;
         }
+        if let Some(viewer) = viewer {
+            open_console(instance, Command::new(viewer))?;
+        }
     }
     if wait {
         wait_for_windows(instance, Some(Instant::now() + timeout))?;
     }
+    Ok(())
+}
+
+fn open_console(instance: &Instance, mut viewer: Command) -> Result<()> {
+    let mut monitor = qmp(instance).context("connect to QEMU for the Windows console")?;
+    let servers = monitor.call("query-vnc-servers", json!({}))?;
+    let server = servers
+        .as_array()
+        .context("invalid VNC server list from QEMU")?
+        .first()
+        .context("this VM started without console support. Run winvm stop, then winvm up --gui")?;
+    if server["server"]
+        .as_array()
+        .context("invalid VNC address list from QEMU")?
+        .is_empty()
+    {
+        monitor
+            .call(
+                "display-update",
+                json!({"type": "vnc", "addresses": [{"type": "unix", "path": CONSOLE}]}),
+            )
+            .context("enable the Windows console")?;
+    }
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(instance.path("viewer.log"))
+        .context("open the console viewer log")?;
+    viewer
+        .current_dir(&instance.dir)
+        .args(["-Shared", "-ReconnectOnError=0", "-AlertOnFatalError=0"])
+        .arg(format!("./{CONSOLE}"))
+        .env_remove("WINVM_PASSWORD_FILE")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    start_session(&mut viewer);
+    let mut viewer = viewer
+        .spawn()
+        .context("launch the Windows console viewer")?;
+    thread::spawn(move || {
+        let _ = viewer.wait();
+    });
     Ok(())
 }
 
@@ -228,7 +285,10 @@ fn supervisor_command(instance: &Instance) -> Result<Command> {
 fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
     let mut command = supervisor_command(instance)?;
     match lifetime {
-        VmLifetime::Persistent => start_session(&mut command),
+        VmLifetime::Persistent => {
+            command.arg("--console");
+            start_session(&mut command);
+        }
         VmLifetime::Job => {
             command.stderr(Stdio::inherit());
             kill_on_parent_exit(&mut command);
@@ -279,13 +339,13 @@ fn wait_for_start(instance: &Instance, child: &mut Child) -> Result<()> {
     )
 }
 
-pub fn supervise(instance: &Instance) -> Result<()> {
+pub fn supervise(instance: &Instance, console: bool) -> Result<()> {
     let ownership = instance.lockfile("running.lock")?;
     ownership
         .try_lock()
         .context("another VM supervisor owns this instance")?;
     ensure!(instance.prepared()?, "no prepared VM state");
-    for socket in [QMP, AGENT, TPM] {
+    for socket in [QMP, AGENT, TPM, CONSOLE] {
         match fs::remove_file(instance.path(socket)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -320,8 +380,8 @@ pub fn supervise(instance: &Instance) -> Result<()> {
         thread::sleep(RETRY);
     }
 
-    let mut qemu =
-        spawn_owned(&mut qemu_command(instance, install, installer_boot)?).context("start QEMU")?;
+    let mut command = qemu_command(instance, install, installer_boot, console)?;
+    let mut qemu = spawn_owned(&mut command).context("start QEMU")?;
     let mut monitor = loop {
         if let Ok(monitor) = qmp(instance) {
             break monitor;
@@ -398,7 +458,12 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-fn qemu_command(instance: &Instance, install: bool, installer_boot: bool) -> Result<Command> {
+fn qemu_command(
+    instance: &Instance,
+    install: bool,
+    installer_boot: bool,
+    console: bool,
+) -> Result<Command> {
     let profile = &instance.profile;
     let uuid = fs::read_to_string(instance.machine_path("uuid")).context("read the VM UUID")?;
     let mut qemu = Command::new(&profile.qemu);
@@ -460,6 +525,9 @@ fn qemu_command(instance: &Instance, install: bool, installer_boot: bool) -> Res
             "-device",
             "ide-hd,drive=disk,bus=ide.0,bootindex=0",
         ]);
+    if console {
+        qemu.args(["-vnc", "none"]);
+    }
     if install {
         let boot = if installer_boot { ",bootindex=1" } else { "" };
         add_cd(
