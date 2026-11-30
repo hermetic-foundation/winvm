@@ -9,7 +9,7 @@ Windows or creating a Microsoft account.
 ## Run a job in a fresh VM
 
 ```sh
-nix run .#winvm -- run -- cmd.exe /c ver
+nix run .#winvm -- run -- powershell.exe -NoProfile -Command '[Environment]::OSVersion.VersionString'
 ```
 
 Each job gets a generated Windows password, one deadline, and automatic VM
