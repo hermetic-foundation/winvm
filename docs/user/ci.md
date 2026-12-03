@@ -83,7 +83,7 @@ the incomplete build.
 Replace the `winvm run` command in the CI script with a command that runs
 your project's check. Pass `--workspace` to copy the selected host directory
 into a fresh Windows directory and run the command there. Transfers use
-VirtIO serial and the guest stays offline.
+VirtIO serial and also work when the flake profile sets `offline = true;`.
 
 ```bash
 exec winvm run --timeout 65m --workspace . \

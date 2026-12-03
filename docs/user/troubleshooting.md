@@ -50,8 +50,8 @@ On a provisioning failure reported by the guest agent, the host records the
 message in `provision-error` in the instance's state directory. Check that
 file and `vm.log`. Inside Windows, the bootstrap log is
 `C:\ProgramData\winvm\bootstrap.log`. A custom provisioning script also has
-`provision.log` and `provision-stderr.log` in that directory. The guest has
-networking disabled, so setup scripts must use files available inside the VM.
+`provision.log` and `provision-stderr.log` in that directory. If the profile
+sets `offline = true;`, setup scripts must use files available inside the VM.
 
 ## A guest command timed out
 

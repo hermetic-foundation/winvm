@@ -495,8 +495,6 @@ fn qemu_command(
             "none",
             "-serial",
             "none",
-            "-nic",
-            "none",
             "-boot",
             "strict=on",
             "-global",
@@ -529,6 +527,12 @@ fn qemu_command(
             "-device",
             "ide-hd,drive=disk,bus=ide.0,bootindex=0",
         ]);
+    if profile.offline {
+        qemu.args(["-nic", "none"]);
+    } else {
+        // Keep the serial controller at its original PCI slot on existing disks.
+        qemu.args(["-netdev", "user,id=lan", "-device", "e1000e,netdev=lan"]);
+    }
     if console {
         qemu.args(["-vnc", "none"]);
     }

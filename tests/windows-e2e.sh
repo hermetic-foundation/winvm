@@ -82,6 +82,9 @@ if ((Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setu
 if (-not (Confirm-SecureBootUEFI)) {
     throw 'Secure Boot is disabled.'
 }
+if (-not (Get-NetIPConfiguration | Where-Object { $_.IPv4Address -and $_.IPv4DefaultGateway })) {
+    throw 'Windows did not acquire an IPv4 address and default gateway.'
+}
 $tpm = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftTpm' -ClassName 'Win32_Tpm'
 if (-not $tpm -or ($tpm.SpecVersion -split ',')[0].Trim() -ne '2.0') {
     throw 'The guest does not have a TPM 2.0 device.'

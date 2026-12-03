@@ -66,11 +66,12 @@ For commercial media, use `EnterpriseS`.
 bash tests/windows-e2e.sh ./result/bin/winvm /path/to/commercial.iso EnterpriseS
 ```
 
-The test checks the Windows edition and build, local account, Secure Boot, and
-TPM 2.0. It restarts the same VM with the install discs detached, then checks
-guest stdout, stderr, and exit code `23`. It also runs a PowerShell script
-from a copied workspace and verifies that a failed check returns its JUnit
-report and binary log. A passing run exits `0` and removes its temporary VM.
+The test checks the Windows edition and build, local account, Secure Boot,
+TPM 2.0, and IPv4 configuration. It restarts the same VM with the install
+discs detached, then checks guest stdout, stderr, and exit code `23`. It also
+runs a PowerShell script from a copied workspace and verifies that a failed
+check returns its JUnit report and binary log. A passing run exits `0` and
+removes its temporary VM.
 On failure, the script prints the private work directory.
 Use its `install.log` and `state/vm.log` to investigate. A failed installation
 can leave the password on its answer disc. [End-to-end test](../../tests/windows-e2e.sh)

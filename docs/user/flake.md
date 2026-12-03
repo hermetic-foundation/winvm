@@ -51,6 +51,7 @@ To test a local winvm checkout, replace the `winvm.url` value with
 | `cpus` | `2` | Virtual CPU count. Integer of at least 2. |
 | `memoryMiB` | `4096` | Guest memory in MiB. Integer of at least 4096. |
 | `diskGiB` | `80` | Virtual disk capacity in GiB. Integer of at least 64. |
+| `offline` | `false` | Set to `true` to run Windows without a network adapter. |
 | `localUser` | `"winvm"` | Local Windows account name. Same characters as `name`, up to 20 characters. Choose a name Windows has not reserved. |
 | `imageName` | `"Windows 11 Enterprise LTSC"` | Name of the x64 installation image inside the ISO. |
 | `isoSha256` | `null` | Optional SHA-256 digest of a local ISO as 64 hexadecimal digits. |
@@ -58,7 +59,10 @@ To test a local winvm checkout, replace the `winvm.url` value with
 
 Nix copies the flake source and provisioning script into the Nix store. Keep
 passwords and Windows ISOs outside the flake source. Supply them to `winvm` at
-runtime. The provision script runs in a guest with networking disabled.
+runtime. By default Windows obtains an IPv4 address and DNS settings from
+QEMU and can initiate LAN and internet connections through the host using NAT.
+Other LAN devices cannot initiate connections to the guest. To use networking
+on an already running VM, stop it and start it with the updated package.
 
 The instance records its profile, including the provisioning script and the
 paths to QEMU and firmware. If those settings or paths change, choose a fresh

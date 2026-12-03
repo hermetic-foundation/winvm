@@ -77,6 +77,16 @@ When artifact collection fails, `exec` keeps a nonzero command status.
 The [CI guide](ci.md) shows how to copy files and use `run` for distinct job
 outcomes and the full Windows exit code.
 
+## Check LAN or internet access
+
+Windows uses the Linux host's connection. To test outbound HTTPS, run the
+following command. Replace the URL with a known service on your LAN to test
+that route.
+
+```sh
+winvm exec -- powershell.exe -NoProfile -Command '(Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 https://example.com).StatusCode'
+```
+
 ## Stop and resume
 
 ```sh

@@ -80,6 +80,8 @@ pub struct Profile {
     pub memory_mib: u32,
     #[serde(rename = "diskGiB")]
     pub disk_gib: u32,
+    #[serde(default)]
+    pub offline: bool,
     pub iso_sha256: Option<String>,
     pub image_name: String,
     pub local_user: String,

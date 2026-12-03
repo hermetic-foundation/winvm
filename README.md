@@ -2,9 +2,9 @@
 
 Run PowerShell on Windows 11 Enterprise LTSC 2024 from an x86-64 Linux host.
 `winvm` installs Windows unattended on QEMU/KVM with a local administrator
-account. The VM starts headless by default, and the guest has networking
-disabled. You can run commands from your Linux shell without signing in to
-Windows or creating a Microsoft account.
+account. The VM starts headless and can connect to the LAN and internet
+through the Linux host by default. You can run commands from your Linux shell
+without signing in to Windows or creating a Microsoft account.
 
 ## Run a job in a fresh VM
 
