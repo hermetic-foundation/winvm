@@ -78,6 +78,22 @@ Keep the base at its original path until every overlay that uses it has been
 removed. If a build is interrupted, the next request for that base discards
 the incomplete build.
 
+## Give a job a host USB device
+
+Use `lsusb` on the runner to find the bus and device numbers. For
+`Bus 001 Device 005`, pass `--usb 001/005` before the guest command separator.
+
+```sh
+winvm run --usb 001/005 -- powershell.exe -NoProfile -Command \
+    'Get-PnpDevice -PresentOnly | Where-Object InstanceId -like "USB\VID_*"'
+```
+
+Repeat `--usb` for each device. Give the runner account read and write access
+to each device node and schedule a single job per physical device at a time.
+Each selection applies to that job's VM. If the job uses `--base-cache`, winvm
+attaches the devices when it starts the job overlay, after the base is ready.
+[Pass a host USB device to Windows](operate.md#pass-a-host-usb-device-to-windows)
+
 ## Run your project's check
 
 Replace the `winvm run` command in the CI script with a command that runs
