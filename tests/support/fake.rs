@@ -160,6 +160,13 @@ fn serve(listen: UnixListener, mut handler: impl FnMut(&mut Stream) -> Result<()
 }
 
 fn qemu(scenario: &str) -> Result<()> {
+    let args: Vec<_> = env::args().collect();
+    let devices: Vec<_> = args
+        .windows(2)
+        .filter_map(|pair| (pair[0] == "-device").then_some(&pair[1]))
+        .filter(|device| device.starts_with("qemu-xhci,") || device.starts_with("usb-host,"))
+        .collect();
+    record("qemu-devices", json!({"devices": devices}))?;
     let qmp = UnixListener::bind("qmp.sock")?;
     let agent = UnixListener::bind("agent.sock")?;
     thread::spawn(move || {

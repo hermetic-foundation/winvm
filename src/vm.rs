@@ -157,18 +157,23 @@ fn open_console(instance: &Instance, mut viewer: Command) -> Result<()> {
 
 pub fn run_job(
     instance: &Instance,
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     argv: &[String],
     workspace: Option<&Workspace>,
 ) -> Result<Execution> {
     require_kvm()?;
-    if let Some(cache) = base_cache {
-        base::prepare_job(instance, cache, iso, Some(InstallPassword::Generated), None)?;
+    if let Some(cache) = boot.base_cache {
+        base::prepare_job(
+            instance,
+            cache,
+            boot.iso,
+            Some(InstallPassword::Generated),
+            None,
+        )?;
     } else {
-        instance.prepare(iso, InstallPassword::Generated)?;
+        instance.prepare(boot.iso, InstallPassword::Generated)?;
     }
-    start(instance, VmLifetime::Job, &[])?;
+    start(instance, VmLifetime::Job, boot.usb)?;
     wait_for_windows(instance, None)?;
     exec(instance, argv, workspace, None)
 }

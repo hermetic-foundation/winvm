@@ -59,6 +59,8 @@ enum Command {
         #[arg(long, default_value = "45m", value_parser = duration)]
         timeout: Duration,
         #[command(flatten)]
+        usb: UsbArgs,
+        #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -126,6 +128,8 @@ enum Command {
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
         #[command(flatten)]
+        usb: UsbArgs,
+        #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -138,6 +142,8 @@ enum Command {
         base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
+        #[command(flatten)]
+        usb: UsbArgs,
         #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
@@ -170,13 +176,17 @@ fn run() -> Result<u8> {
             base_cache,
             iso,
             timeout,
+            usb: UsbArgs { usb },
             workspace,
             argv,
             json,
         } => {
             return job::run(
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 timeout,
                 &workspace,
                 &argv,
@@ -187,13 +197,17 @@ fn run() -> Result<u8> {
             deadline_ns,
             base_cache,
             iso,
+            usb: UsbArgs { usb },
             workspace,
             argv,
             json,
         } => {
             return job::own(
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 deadline_ns,
                 &workspace,
                 &argv,
@@ -204,13 +218,17 @@ fn run() -> Result<u8> {
             job_dir,
             base_cache,
             iso,
+            usb: UsbArgs { usb },
             workspace,
             argv,
         } => {
             job::work(
                 &job_dir,
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 &workspace,
                 &argv,
             )?;
