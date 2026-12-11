@@ -13,6 +13,7 @@ use serde_json::json;
 use crate::base;
 use crate::instance::{InstallPassword, Instance};
 use crate::protocol::{Connection, GuestOutput};
+use crate::usb::{self, UsbDevice};
 use crate::workspace::Workspace;
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -45,10 +46,16 @@ pub struct Execution {
     pub artifact_errors: Vec<anyhow::Error>,
 }
 
+#[derive(Clone, Copy)]
+pub struct BootOptions<'a> {
+    pub base_cache: Option<&'a Path>,
+    pub iso: Option<&'a Path>,
+    pub usb: &'a [UsbDevice],
+}
+
 pub fn up(
     instance: &Instance,
-    base_cache: Option<&Path>,
-    iso: Option<&Path>,
+    boot: BootOptions<'_>,
     password: Option<&Path>,
     gui: bool,
     wait: bool,
@@ -68,27 +75,32 @@ pub fn up(
         let commands = instance.lockfile("commands.lock")?;
         lock_until(&commands, deadline)?;
         instance.check_profile()?;
-        if !live(instance)? {
+        if live(instance)? {
+            ensure!(
+                boot.usb.is_empty(),
+                "USB passthrough requires a stopped VM. Run winvm stop, then retry"
+            );
+        } else {
             require_kvm()?;
             if !instance.prepared()? {
-                if let Some(cache) = base_cache {
+                if let Some(cache) = boot.base_cache {
                     base::prepare_job(
                         instance,
                         cache,
-                        iso,
+                        boot.iso,
                         password.map(InstallPassword::File),
                         Some(deadline),
                     )?;
                 } else {
                     instance.prepare(
-                        iso,
+                        boot.iso,
                         InstallPassword::File(password.context(
                             "provide --password-file or WINVM_PASSWORD_FILE for the local account",
                         )?),
                     )?;
                 }
             }
-            start(instance, VmLifetime::Persistent)?;
+            start(instance, VmLifetime::Persistent, boot.usb)?;
         }
         if let Some(viewer) = viewer {
             open_console(instance, Command::new(viewer))?;
@@ -145,18 +157,23 @@ fn open_console(instance: &Instance, mut viewer: Command) -> Result<()> {
 
 pub fn run_job(
     instance: &Instance,
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     argv: &[String],
     workspace: Option<&Workspace>,
 ) -> Result<Execution> {
     require_kvm()?;
-    if let Some(cache) = base_cache {
-        base::prepare_job(instance, cache, iso, Some(InstallPassword::Generated), None)?;
+    if let Some(cache) = boot.base_cache {
+        base::prepare_job(
+            instance,
+            cache,
+            boot.iso,
+            Some(InstallPassword::Generated),
+            None,
+        )?;
     } else {
-        instance.prepare(iso, InstallPassword::Generated)?;
+        instance.prepare(boot.iso, InstallPassword::Generated)?;
     }
-    start(instance, VmLifetime::Job)?;
+    start(instance, VmLifetime::Job, boot.usb)?;
     wait_for_windows(instance, None)?;
     exec(instance, argv, workspace, None)
 }
@@ -286,8 +303,9 @@ fn supervisor_command(instance: &Instance) -> Result<Command> {
     Ok(command)
 }
 
-fn start(instance: &Instance, lifetime: VmLifetime) -> Result<()> {
+fn start(instance: &Instance, lifetime: VmLifetime, usb: &[UsbDevice]) -> Result<()> {
     let mut command = supervisor_command(instance)?;
+    usb::append_cli_args(&mut command, usb);
     match lifetime {
         VmLifetime::Persistent => {
             command.arg("--console");
@@ -343,7 +361,7 @@ fn wait_for_start(instance: &Instance, child: &mut Child) -> Result<()> {
     )
 }
 
-pub fn supervise(instance: &Instance, console: bool) -> Result<()> {
+pub fn supervise(instance: &Instance, console: bool, usb: &[UsbDevice]) -> Result<()> {
     let ownership = instance.lockfile("running.lock")?;
     ownership
         .try_lock()
@@ -384,7 +402,7 @@ pub fn supervise(instance: &Instance, console: bool) -> Result<()> {
         thread::sleep(RETRY);
     }
 
-    let mut command = qemu_command(instance, install, installer_boot, console)?;
+    let mut command = qemu_command(instance, install, installer_boot, console, usb)?;
     let mut qemu = spawn_owned(&mut command).context("start QEMU")?;
     let mut monitor = loop {
         if let Ok(monitor) = qmp(instance) {
@@ -467,6 +485,7 @@ fn qemu_command(
     install: bool,
     installer_boot: bool,
     console: bool,
+    usb: &[UsbDevice],
 ) -> Result<Command> {
     let profile = &instance.profile;
     let uuid = fs::read_to_string(instance.machine_path("uuid")).context("read the VM UUID")?;
@@ -554,6 +573,7 @@ fn qemu_command(
         )?;
         add_cd(&mut qemu, "virtio-iso", &profile.virtio_iso, 3, "")?;
     }
+    usb::append_qemu_args(&mut qemu, usb);
     Ok(qemu)
 }
 

@@ -51,6 +51,25 @@ If the window fails to open, check `viewer.log` in the VM's state directory.
 If the VM is still running from before console support was added, shut it
 down with `winvm stop`, then run `winvm up --gui`.
 
+## Pass a host USB device to Windows
+
+Run `lsusb` on the Linux host and find the peripheral's `Bus` and `Device`
+numbers. For `Bus 001 Device 005`, use the following command to start the VM.
+
+```sh
+winvm up --usb 001/005 --wait
+```
+
+The account running winvm needs read and write access to the corresponding
+device node, `/dev/bus/usb/001/005` in this example. Repeat `--usb` for each
+device. The host and other VMs may lose access to the device while Windows
+uses it. Unmount any host filesystems on a USB drive before passing it through.
+
+The selection applies to one launch. To change it, run `winvm stop` and start
+the VM again with the desired flags. Run `lsusb` again after reconnecting a
+device because Linux may assign a new number. If startup fails, check `vm.log`
+in the VM state directory for the QEMU error.
+
 ## Check readiness and run a command
 
 ```sh

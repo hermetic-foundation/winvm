@@ -38,6 +38,10 @@ fn main() -> Result<()> {
 
     type TestCase = (&'static str, fn(&Fixture));
     let tests: &[TestCase] = &[
+        (
+            "USB devices belong to the job",
+            usb_devices_belong_to_the_job,
+        ),
         ("parallel jobs", parallel_jobs),
         ("JSON exit codes and output", json_exit_codes),
         ("workspace artifacts and outcomes", workspace_artifacts),
@@ -378,6 +382,46 @@ fn assert_guest_streams(result: &Value) {
             .unwrap(),
         b"guest diagnostics\n"
     );
+}
+
+fn usb_devices_belong_to_the_job(fixture: &Fixture) {
+    let usb_args = || {
+        ["--usb", "001/005", "--usb", "001/006"]
+            .map(OsString::from)
+            .to_vec()
+    };
+    let mut job = fixture.start(
+        "success",
+        "10s",
+        JobOptions {
+            args: usb_args(),
+            ..Default::default()
+        },
+    );
+    exit_code(&job.finish(10), 0);
+    assert_eq!(
+        job.wait_event("qemu-devices")["devices"],
+        json!([
+            "qemu-xhci,id=winvm-usb",
+            "usb-host,bus=winvm-usb.0,hostbus=1,hostaddr=5",
+            "usb-host,bus=winvm-usb.0,hostbus=1,hostaddr=6",
+        ])
+    );
+    fixture.assert_reclaimed(&job);
+
+    let mut builder = fixture.start(
+        "unready",
+        "15s",
+        JobOptions {
+            cache: Some(&fixture.path("base-cache")),
+            args: usb_args(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(builder.wait_event("qemu-devices")["devices"], json!([]));
+    builder.signal(libc::SIGTERM);
+    exit_code(&builder.finish(5), 143);
+    fixture.assert_reclaimed(&builder);
 }
 
 fn parallel_jobs(fixture: &Fixture) {

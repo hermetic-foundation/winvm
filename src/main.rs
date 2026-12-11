@@ -3,6 +3,7 @@ mod instance;
 mod job;
 mod job_result;
 mod protocol;
+mod usb;
 mod vm;
 mod workspace;
 
@@ -10,8 +11,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
+use crate::usb::UsbDevice;
+use crate::vm::BootOptions;
 use crate::workspace::WorkspaceArgs;
 
 #[derive(Parser)]
@@ -22,6 +25,13 @@ struct Cli {
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct UsbArgs {
+    /// Pass a host USB device from lsusb to this VM. Repeat for multiple devices.
+    #[arg(long, value_name = "BUS/DEVICE")]
+    usb: Vec<UsbDevice>,
 }
 
 #[derive(Subcommand)]
@@ -49,6 +59,8 @@ enum Command {
         #[arg(long, default_value = "45m", value_parser = duration)]
         timeout: Duration,
         #[command(flatten)]
+        usb: UsbArgs,
+        #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -72,6 +84,8 @@ enum Command {
         wait: bool,
         #[arg(long, default_value = "45m", value_parser = duration)]
         timeout: Duration,
+        #[command(flatten)]
+        usb: UsbArgs,
     },
     /// Report the current machine and guest status.
     Status {
@@ -100,6 +114,8 @@ enum Command {
     Supervise {
         #[arg(long)]
         console: bool,
+        #[command(flatten)]
+        usb: UsbArgs,
     },
     #[command(hide = true)]
     RunOwner {
@@ -111,6 +127,8 @@ enum Command {
         base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
+        #[command(flatten)]
+        usb: UsbArgs,
         #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
@@ -124,6 +142,8 @@ enum Command {
         base_cache: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         iso: Option<PathBuf>,
+        #[command(flatten)]
+        usb: UsbArgs,
         #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(last = true, required = true)]
@@ -156,13 +176,17 @@ fn run() -> Result<u8> {
             base_cache,
             iso,
             timeout,
+            usb: UsbArgs { usb },
             workspace,
             argv,
             json,
         } => {
             return job::run(
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 timeout,
                 &workspace,
                 &argv,
@@ -173,13 +197,17 @@ fn run() -> Result<u8> {
             deadline_ns,
             base_cache,
             iso,
+            usb: UsbArgs { usb },
             workspace,
             argv,
             json,
         } => {
             return job::own(
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 deadline_ns,
                 &workspace,
                 &argv,
@@ -190,13 +218,17 @@ fn run() -> Result<u8> {
             job_dir,
             base_cache,
             iso,
+            usb: UsbArgs { usb },
             workspace,
             argv,
         } => {
             job::work(
                 &job_dir,
-                iso.as_deref(),
-                base_cache.as_deref(),
+                BootOptions {
+                    iso: iso.as_deref(),
+                    base_cache: base_cache.as_deref(),
+                    usb: &usb,
+                },
                 &workspace,
                 &argv,
             )?;
@@ -227,10 +259,14 @@ fn run() -> Result<u8> {
             gui,
             wait,
             timeout,
+            usb: UsbArgs { usb },
         } => vm::up(
             &instance,
-            base_cache.as_deref(),
-            iso.as_deref(),
+            BootOptions {
+                iso: iso.as_deref(),
+                base_cache: base_cache.as_deref(),
+                usb: &usb,
+            },
             password_file.as_deref(),
             gui,
             wait,
@@ -261,9 +297,10 @@ fn run() -> Result<u8> {
             )?);
         }
         Command::Stop { timeout, force } => vm::stop(&instance, timeout, force)?,
-        Command::Supervise { console } => {
-            vm::supervise(&instance, console).context("VM supervisor")?
-        }
+        Command::Supervise {
+            console,
+            usb: UsbArgs { usb },
+        } => vm::supervise(&instance, console, &usb).context("VM supervisor")?,
         Command::CreatePasswordFile { .. }
         | Command::Run { .. }
         | Command::RunOwner { .. }

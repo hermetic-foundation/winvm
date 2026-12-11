@@ -13,6 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::job_result::JobReport;
+use crate::usb;
+use crate::vm::BootOptions;
 use crate::workspace::WorkspaceArgs;
 
 const POLL: Duration = Duration::from_millis(25);
@@ -20,22 +22,20 @@ const RESULT_FILE: &str = "job-result.json";
 static CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 pub fn run(
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     timeout: Duration,
     workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<u8> {
-    match launch(iso, base_cache, timeout, workspace, argv, json) {
+    match launch(boot, timeout, workspace, argv, json) {
         Ok(status) => Ok(status),
         Err(error) => emit(JobReport::host_error(error), json),
     }
 }
 
 fn launch(
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     timeout: Duration,
     workspace: &WorkspaceArgs,
     argv: &[String],
@@ -58,7 +58,7 @@ fn launch(
     if json {
         command.arg("--json");
     }
-    append_guest_args(&mut command, iso, base_cache, workspace, argv);
+    append_guest_args(&mut command, boot, workspace, argv);
     crate::vm::start_session(&mut command);
 
     if monotonic_now()? >= deadline {
@@ -80,15 +80,14 @@ fn launch(
 }
 
 pub fn own(
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     deadline_ns: u64,
     workspace: &WorkspaceArgs,
     argv: &[String],
     json: bool,
 ) -> Result<u8> {
-    let result = own_job(iso, base_cache, deadline_ns, workspace, argv, json)
-        .unwrap_or_else(JobReport::host_error);
+    let result =
+        own_job(boot, deadline_ns, workspace, argv, json).unwrap_or_else(JobReport::host_error);
     emit(result, json)
 }
 
@@ -105,8 +104,7 @@ fn exit_code(status: std::process::ExitStatus, process: &str) -> Result<u8> {
 }
 
 fn own_job(
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     deadline_ns: u64,
     workspace: &WorkspaceArgs,
     argv: &[String],
@@ -122,7 +120,7 @@ fn own_job(
         return Ok(reason.report());
     }
     let dir = job_directory()?;
-    let mut outcome = run_worker(&dir, iso, base_cache, workspace, argv, deadline, json)
+    let mut outcome = run_worker(&dir, boot, workspace, argv, deadline, json)
         .unwrap_or_else(JobReport::host_error);
     if let Err(error) =
         fs::remove_dir_all(&dir).with_context(|| format!("remove job state {}", dir.display()))
@@ -134,16 +132,15 @@ fn own_job(
 
 pub fn work(
     dir: &Path,
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     workspace: &WorkspaceArgs,
     argv: &[String],
 ) -> Result<()> {
     let result = (|| {
         let (profile, profile_bytes) = crate::instance::Profile::load()?;
         let instance = crate::instance::Instance::open(dir, profile, profile_bytes)?;
-        let workspace = workspace.open(&instance.dir, base_cache)?;
-        crate::vm::run_job(&instance, iso, base_cache, argv, workspace.as_ref())
+        let workspace = workspace.open(&instance.dir, boot.base_cache)?;
+        crate::vm::run_job(&instance, boot, argv, workspace.as_ref())
     })();
     let file = File::create_new(dir.join(RESULT_FILE)).context("create worker result")?;
     JobReport::from_execution(result).write_json(BufWriter::new(file))
@@ -162,25 +159,24 @@ fn job_directory() -> Result<PathBuf> {
 
 fn append_guest_args(
     command: &mut Command,
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     workspace: &WorkspaceArgs,
     argv: &[String],
 ) {
-    if let Some(iso) = iso {
+    if let Some(iso) = boot.iso {
         command.arg("--iso").arg(iso);
     }
-    if let Some(cache) = base_cache {
+    if let Some(cache) = boot.base_cache {
         command.arg("--base-cache").arg(cache);
     }
+    usb::append_cli_args(command, boot.usb);
     workspace.append_args(command);
     command.arg("--").args(argv);
 }
 
 fn run_worker(
     dir: &Path,
-    iso: Option<&Path>,
-    base_cache: Option<&Path>,
+    boot: BootOptions<'_>,
     workspace: &WorkspaceArgs,
     argv: &[String],
     deadline: Duration,
@@ -195,7 +191,7 @@ fn run_worker(
     if json {
         command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
     }
-    append_guest_args(&mut command, iso, base_cache, workspace, argv);
+    append_guest_args(&mut command, boot, workspace, argv);
     crate::vm::start_session(&mut command);
     crate::vm::kill_on_parent_exit(&mut command);
 
